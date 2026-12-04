@@ -1,0 +1,235 @@
+"""Traditional Multiscale DIP Crack Detector for CRACK VISION.
+
+Provides purely mathematical, non-AI/non-DL crack segmentation using:
+  1. Illumination normalization & edge-preserving denoising (preprocessing).
+  2. Multiscale morphological Black-Hat transforms (dark valley extraction).
+  3. Multiscale Hessian / Frangi ridge response (elongated crack enhancement).
+  4. Robust MAD noise-floor + hysteresis thresholding.
+  5. Morphological refinement & stain/blob rejection.
+
+Exposes `predict(image) -> segmentation_mask` to satisfy the Module Integration
+Contract (`predict(image) -> uint8 binary mask (0/255)`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+from skimage.filters import frangi
+
+from image_processing.postprocessing import morphological_refine
+from image_processing.preprocessing import (
+    ColorSpace,
+    PreprocessedResult,
+    PreprocessingConfig,
+    preprocess_image,
+)
+
+
+@dataclass
+class DetectorConfig:
+    """Parameters for traditional multiscale DIP crack detection."""
+
+    surface_preset: str = "General"
+    preprocessing: PreprocessingConfig = field(default_factory=PreprocessingConfig)
+    blackhat_scales: Tuple[int, ...] = (5, 9, 15, 25)
+    frangi_sigmas: Tuple[float, ...] = (1.0, 2.0, 3.5)
+    use_frangi: bool = True
+    frangi_weight: float = 0.35
+    min_crack_contrast: float = 22.0
+    high_sigma: float = 4.5
+    low_sigma: float = 2.5
+    open_kernel_size: int = 3
+    close_kernel_size: int = 3
+    min_crack_area: int = 35
+    filter_round_blobs: bool = True
+    max_round_solidity: float = 0.85
+    min_elongation: float = 1.6
+
+
+@dataclass
+class DetectionResult:
+    """Detailed outputs from the traditional DIP crack detector."""
+
+    mask: np.ndarray  # Binary uint8 (0 / 255) at original input resolution
+    working_mask: np.ndarray  # Binary uint8 (0 / 255) at preprocessed working resolution
+    response_map: np.ndarray  # Normalized multiscale response (uint8, 0..255)
+    blackhat_map: np.ndarray  # Multiscale black-hat response (uint8, 0..255)
+    preprocessed: PreprocessedResult
+
+
+_SURFACE_PRESETS: Dict[str, Dict[str, object]] = {
+    "General": {
+        "blackhat_scales": (5, 9, 15, 25),
+        "min_crack_contrast": 22.0,
+        "high_sigma": 4.5,
+        "low_sigma": 2.5,
+        "min_crack_area": 35,
+        "clahe_clip_limit": 2.5,
+    },
+    "Concrete": {
+        "blackhat_scales": (5, 11, 19, 29),
+        "min_crack_contrast": 24.0,
+        "high_sigma": 4.8,
+        "low_sigma": 2.6,
+        "min_crack_area": 45,
+        "clahe_clip_limit": 2.2,
+    },
+    "Building Wall / Plaster": {
+        "blackhat_scales": (3, 7, 13, 21),
+        "min_crack_contrast": 18.0,
+        "high_sigma": 4.0,
+        "low_sigma": 2.2,
+        "min_crack_area": 30,
+        "clahe_clip_limit": 2.8,
+    },
+    "Road / Asphalt": {
+        "blackhat_scales": (7, 13, 21, 31),
+        "min_crack_contrast": 26.0,
+        "high_sigma": 5.0,
+        "low_sigma": 2.8,
+        "min_crack_area": 55,
+        "clahe_clip_limit": 2.0,
+    },
+    "Structural (Beam/Column/Bridge)": {
+        "blackhat_scales": (5, 9, 17, 27),
+        "min_crack_contrast": 22.0,
+        "high_sigma": 4.5,
+        "low_sigma": 2.5,
+        "min_crack_area": 40,
+        "clahe_clip_limit": 2.5,
+    },
+}
+
+
+def get_surface_preset(name: str = "General") -> DetectorConfig:
+    """Build a DetectorConfig tuned for one of the four target surface categories."""
+    preset = _SURFACE_PRESETS.get(name, _SURFACE_PRESETS["General"])
+    pre_cfg = PreprocessingConfig(clahe_clip_limit=float(preset["clahe_clip_limit"]))
+    return DetectorConfig(
+        surface_preset=name if name in _SURFACE_PRESETS else "General",
+        preprocessing=pre_cfg,
+        blackhat_scales=tuple(preset["blackhat_scales"]),  # type: ignore[arg-type]
+        min_crack_contrast=float(preset["min_crack_contrast"]),
+        high_sigma=float(preset["high_sigma"]),
+        low_sigma=float(preset["low_sigma"]),
+        min_crack_area=int(preset["min_crack_area"]),
+    )
+
+
+def _multiscale_blackhat(gray: np.ndarray, scales: Tuple[int, ...]) -> np.ndarray:
+    """Compute pixel-wise maximum morphological Black-Hat across multiple kernel sizes."""
+    response = np.zeros(gray.shape, dtype=np.float32)
+    for scale in scales:
+        k = max(3, int(scale))
+        if k % 2 == 0:
+            k += 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        bh = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel).astype(np.float32)
+        response = np.maximum(response, bh)
+    return response
+
+
+def _hysteresis_threshold(
+    response: np.ndarray,
+    t_low: float,
+    t_high: float,
+) -> np.ndarray:
+    """Keep weak crack pixels only when 8-connected to strong core crack pixels."""
+    strong = (response >= t_high).astype(np.uint8)
+    if not np.any(strong):
+        return np.zeros(response.shape, dtype=np.uint8)
+
+    weak = (response >= t_low).astype(np.uint8)
+    num_labels, labels = cv2.connectedComponents(weak, connectivity=8)
+    strong_labels = np.unique(labels[strong > 0])
+    strong_labels = strong_labels[strong_labels > 0]
+    if strong_labels.size == 0:
+        return np.zeros(response.shape, dtype=np.uint8)
+
+    mask = np.isin(labels, strong_labels)
+    return np.where(mask, np.uint8(255), np.uint8(0))
+
+
+def detect_cracks_detailed(
+    image: np.ndarray,
+    config: Optional[DetectorConfig] = None,
+    color_space: ColorSpace = "BGR",
+) -> DetectionResult:
+    """Run traditional multiscale DIP crack detection and return detailed maps."""
+    cfg = config or DetectorConfig()
+    pre = preprocess_image(image, config=cfg.preprocessing, color_space=color_space)
+
+    # Use illumination-normalized + denoised grayscale for stable physical valley depth
+    # without CLAHE background noise amplification.
+    base_gray = pre.denoised
+    bh_raw = _multiscale_blackhat(base_gray, cfg.blackhat_scales)
+
+    if cfg.use_frangi and np.max(bh_raw) > cfg.min_crack_contrast * 0.5:
+        # Compute Hessian-based dark tubular/crack response (pure math, no AI/ML).
+        # Modulate bh_raw rather than scaling by per-image max(frangi), so flat/shadow
+        # images cannot be artificially boosted above the physical contrast floor.
+        img_norm = base_gray.astype(np.float32) / 255.0
+        frangi_resp = frangi(
+            img_norm,
+            sigmas=cfg.frangi_sigmas,
+            alpha=0.5,
+            beta=0.5,
+            black_ridges=True,
+        ).astype(np.float32)
+        ridge_factor = np.clip(frangi_resp * 3.0, 0.0, 1.0)
+        w = float(np.clip(cfg.frangi_weight, 0.0, 0.5))
+        combined = bh_raw * ((1.0 - w) + w * ridge_factor)
+    else:
+        combined = bh_raw
+
+    # Robust noise-floor estimation via Median Absolute Deviation (MAD)
+    median_val = float(np.median(combined))
+    mad = float(np.median(np.abs(combined - median_val))) * 1.4826
+    noise_scale = max(mad, 2.0)
+
+    t_high = max(cfg.min_crack_contrast, median_val + cfg.high_sigma * noise_scale)
+    t_low = max(
+        cfg.min_crack_contrast * 0.55, median_val + cfg.low_sigma * noise_scale
+    )
+    t_low = min(t_low, t_high)
+
+    raw_mask = _hysteresis_threshold(combined, t_low=t_low, t_high=t_high)
+    working_mask = morphological_refine(
+        raw_mask,
+        open_kernel_size=cfg.open_kernel_size,
+        close_kernel_size=cfg.close_kernel_size,
+        min_area=cfg.min_crack_area,
+        filter_round_blobs=cfg.filter_round_blobs,
+        max_round_solidity=cfg.max_round_solidity,
+        min_elongation=cfg.min_elongation,
+    )
+
+    orig_h, orig_w = image.shape[:2]
+    work_h, work_w = working_mask.shape[:2]
+    if (orig_h, orig_w) != (work_h, work_w):
+        final_mask = cv2.resize(
+            working_mask, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST
+        )
+    else:
+        final_mask = working_mask.copy()
+
+    return DetectionResult(
+        mask=final_mask,
+        working_mask=working_mask,
+        response_map=np.clip(combined, 0, 255).astype(np.uint8),
+        blackhat_map=np.clip(bh_raw, 0, 255).astype(np.uint8),
+        preprocessed=pre,
+    )
+
+
+def predict(
+    image: np.ndarray,
+    config: Optional[DetectorConfig] = None,
+    color_space: ColorSpace = "BGR",
+) -> np.ndarray:
+    """Module Integration Contract: predict(image) -> binary segmentation_mask (0/255)."""
+    return detect_cracks_detailed(image, config=config, color_space=color_space).mask

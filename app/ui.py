@@ -1,0 +1,215 @@
+"""Sidebar configuration and built-in synthetic test sample generator."""
+
+from __future__ import annotations
+
+from typing import Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+import streamlit as st
+
+from image_processing.crack_detector import DetectorConfig, get_surface_preset
+from image_processing.postprocessing import SkeletonMethod
+from measurement.calibration import (
+    PAPER_DEFAULT_MU_MM_PER_PX,
+    CalibrationInfo,
+    calibrate_from_ruler,
+    calibrate_from_scale,
+    paper_default_calibration,
+    uncalibrated,
+)
+
+DEMO_SAMPLE_NAMES = [
+    "Concrete Linear Crack",
+    "Branched Network Crack",
+    "Thin Hairline Plaster Crack",
+    "Shadow & Stain Only (Negative Sample)",
+    "Asphalt Road Crack + Reference Ruler",
+]
+
+
+def generate_demo_image(sample_name: str) -> np.ndarray:
+    """Create reproducible synthetic surface images (RGB uint8) for testing."""
+    rng = np.random.default_rng(42)
+    h, w = 480, 640
+
+    if sample_name == "Concrete Linear Crack":
+        base = rng.normal(185, 8, (h, w)).astype(np.float32)
+        # Mild uneven illumination gradient
+        x_grad = np.linspace(0.85, 1.05, w, dtype=np.float32)[None, :]
+        img = np.clip(base * x_grad, 0, 255).astype(np.uint8)
+        rgb = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+        pts = np.array(
+            [[60, 120], [180, 155], [310, 210], [450, 275], [580, 340]], np.int32
+        )
+        cv2.polylines(rgb, [pts], False, (35, 35, 35), thickness=6, lineType=cv2.LINE_AA)
+        return rgb
+
+    if sample_name == "Branched Network Crack":
+        base = rng.normal(175, 10, (h, w)).astype(np.uint8)
+        rgb = cv2.cvtColor(base, cv2.COLOR_GRAY2RGB)
+        main_pts = np.array([[70, 240], [220, 220], [360, 245], [560, 230]], np.int32)
+        branch1 = np.array([[220, 220], [280, 120], [340, 60]], np.int32)
+        branch2 = np.array([[360, 245], [430, 350], [510, 420]], np.int32)
+        cv2.polylines(rgb, [main_pts], False, (30, 30, 30), thickness=5, lineType=cv2.LINE_AA)
+        cv2.polylines(rgb, [branch1], False, (40, 40, 40), thickness=3, lineType=cv2.LINE_AA)
+        cv2.polylines(rgb, [branch2], False, (40, 40, 40), thickness=4, lineType=cv2.LINE_AA)
+        return rgb
+
+    if sample_name == "Thin Hairline Plaster Crack":
+        base = rng.normal(215, 4, (h, w)).astype(np.uint8)
+        rgb = cv2.cvtColor(base, cv2.COLOR_GRAY2RGB)
+        pts = np.array(
+            [[100, 80], [190, 140], [270, 230], [330, 320], [420, 410]], np.int32
+        )
+        cv2.polylines(rgb, [pts], False, (65, 65, 65), thickness=2, lineType=cv2.LINE_AA)
+        return rgb
+
+    if sample_name == "Shadow & Stain Only (Negative Sample)":
+        base = rng.normal(190, 6, (h, w)).astype(np.float32)
+        yy, xx = np.mgrid[0:h, 0:w]
+        # Broad soft diagonal shadow
+        shadow = 1.0 - 0.35 * (1.0 / (1.0 + np.exp(-(xx + yy - 560) / 35.0)))
+        img = base * shadow
+        # Circular surface stain
+        stain_dist = np.hypot(xx - 210, yy - 180)
+        img -= 32.0 * np.exp(-(stain_dist**2) / (2 * 38.0**2))
+        img_u8 = np.clip(img, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(img_u8, cv2.COLOR_GRAY2RGB)
+
+    # Asphalt Road Crack + Reference Ruler
+    base = rng.normal(125, 11, (h, w)).astype(np.uint8)
+    rgb = cv2.cvtColor(base, cv2.COLOR_GRAY2RGB)
+    pts = np.array([[90, 360], [210, 290], [340, 250], [490, 160]], np.int32)
+    cv2.polylines(rgb, [pts], False, (20, 20, 20), thickness=7, lineType=cv2.LINE_AA)
+    # Draw a visual 100 px reference bar at bottom-left representing e.g. 50 mm
+    cv2.rectangle(rgb, (40, 420), (240, 445), (235, 220, 60), -1)
+    cv2.line(rgb, (40, 432), (240, 432), (20, 20, 20), 2)
+    cv2.putText(
+        rgb,
+        "100 mm ref (200 px)",
+        (45, 412),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (235, 220, 60),
+        2,
+    )
+    return rgb
+
+
+def render_sidebar(
+    image_shape: Optional[Tuple[int, int]] = None,
+) -> Tuple[DetectorConfig, CalibrationInfo, SkeletonMethod, Dict[str, bool]]:
+    """Render sidebar controls and return pipeline config, calibration, and view options."""
+    st.sidebar.header("1. Surface & DIP Settings")
+    preset_name = st.sidebar.selectbox(
+        "Surface Category",
+        [
+            "General",
+            "Concrete",
+            "Building Wall / Plaster",
+            "Road / Asphalt",
+            "Structural (Beam/Column/Bridge)",
+        ],
+    )
+    cfg = get_surface_preset(preset_name)
+
+    with st.sidebar.expander("Preprocessing & Detection Tuning", expanded=False):
+        cfg.preprocessing.normalize_illumination = st.checkbox(
+            "Illumination Normalization (Shadow Suppression)",
+            value=cfg.preprocessing.normalize_illumination,
+        )
+        cfg.preprocessing.denoise_method = st.selectbox(
+            "Noise Reduction",
+            ["bilateral", "gaussian", "median", "none"],
+            index=0,
+        )  # type: ignore[assignment]
+        cfg.preprocessing.apply_clahe = st.checkbox(
+            "CLAHE Contrast Enhancement", value=cfg.preprocessing.apply_clahe
+        )
+        cfg.preprocessing.clahe_clip_limit = st.slider(
+            "CLAHE Clip Limit", 1.0, 5.0, float(cfg.preprocessing.clahe_clip_limit), 0.1
+        )
+        cfg.use_frangi = st.checkbox(
+            "Multiscale Hessian / Frangi Filter", value=cfg.use_frangi
+        )
+        cfg.min_crack_contrast = st.slider(
+            "Min Crack Contrast Threshold",
+            8.0,
+            60.0,
+            float(cfg.min_crack_contrast),
+            1.0,
+        )
+        cfg.min_crack_area = st.slider(
+            "Min Crack Area (pixels)", 10, 300, int(cfg.min_crack_area), 5
+        )
+        cfg.filter_round_blobs = st.checkbox(
+            "Reject Round Stains / Blobs", value=cfg.filter_round_blobs
+        )
+
+    st.sidebar.header("2. Skeleton & Measurement")
+    skel_choice = st.sidebar.radio(
+        "Skeletonization Mode",
+        ["Refined Single-Pixel (Eqs. 16–18 + Thinning)", "Pure Lantuéjoul (Eqs. 16–18)"],
+        index=0,
+    )
+    skeleton_method: SkeletonMethod = (
+        "refined" if skel_choice.startswith("Refined") else "lantuejoul"
+    )
+
+    st.sidebar.header("3. Spatial Calibration")
+    cal_mode = st.sidebar.radio(
+        "Calibration Mode",
+        [
+            "Uncalibrated (Pixels)",
+            f"Paper Default ({PAPER_DEFAULT_MU_MM_PER_PX} mm/px)",
+            "Manual Scale (mm/px)",
+            "Manual 2-Point Ruler Calibration",
+        ],
+        index=0,
+    )
+
+    if cal_mode == "Uncalibrated (Pixels)":
+        calibration = uncalibrated()
+    elif cal_mode.startswith("Paper Default"):
+        calibration = paper_default_calibration()
+    elif cal_mode == "Manual Scale (mm/px)":
+        mu_val = st.sidebar.number_input(
+            "Scale factor μ (mm per pixel)",
+            min_value=0.001,
+            max_value=100.0,
+            value=0.92,
+            step=0.01,
+            format="%.4f",
+        )
+        calibration = calibrate_from_scale(mu_val)
+    else:
+        max_h, max_w = image_shape if image_shape else (480, 640)
+        c1, c2 = st.sidebar.columns(2)
+        x1 = c1.number_input("Ruler X1", 0, max_w - 1, min(40, max_w - 1))
+        y1 = c2.number_input("Ruler Y1", 0, max_h - 1, min(432, max_h - 1))
+        x2 = c1.number_input("Ruler X2", 0, max_w - 1, min(240, max_w - 1))
+        y2 = c2.number_input("Ruler Y2", 0, max_h - 1, min(432, max_h - 1))
+        real_mm = st.sidebar.number_input(
+            "Known Ruler Length (mm)", min_value=0.1, max_value=10000.0, value=100.0
+        )
+        try:
+            calibration = calibrate_from_ruler((x1, y1), (x2, y2), real_mm)
+            st.sidebar.info(
+                f"Computed μ = {calibration.scale:.4f} mm/px "
+                f"({calibration.ruler_distance_px:.1f} px)"
+            )
+        except ValueError as exc:
+            st.sidebar.error(str(exc))
+            calibration = uncalibrated()
+
+    st.sidebar.header("4. Overlay Display")
+    view_opts = {
+        "show_skeleton": st.sidebar.checkbox("Show Skeleton", value=True),
+        "show_width_lines": st.sidebar.checkbox(
+            "Show Eq. (19) Width Lines", value=True
+        ),
+        "show_bboxes": st.sidebar.checkbox("Show Eq. (22) Bounding Boxes", value=True),
+    }
+
+    return cfg, calibration, skeleton_method, view_opts
