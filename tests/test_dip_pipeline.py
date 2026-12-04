@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 import pytest
 
@@ -80,3 +81,29 @@ def test_predict_detects_thin_hairline_crack():
     cfg = get_surface_preset("Building Wall / Plaster")
     mask = predict(thin_img, config=cfg, color_space="RGB")
     assert np.count_nonzero(mask) > 200
+
+
+def test_predict_rejects_curved_relief_shadow_crossing_crack():
+    """Simulate a wall relief arch shadow crossed by a sharp horizontal crack."""
+    rng = np.random.default_rng(7)
+    h, w = 480, 640
+    wall = rng.normal(175, 4, (h, w)).astype(np.float32)
+
+    # Smooth curved arch shadow (penumbra ~16 px wide, ~55 gray levels deep)
+    yy, xx = np.mgrid[0:h, 0:w]
+    arch_dist = np.abs(np.hypot(xx - 320, yy - 260) - 160.0)
+    shadow = 55.0 * np.exp(-(arch_dist**2) / (2 * 6.5**2))
+    wall -= shadow
+    wall_u8 = np.clip(wall, 0, 255).astype(np.uint8)
+    rgb = cv2.cvtColor(wall_u8, cv2.COLOR_GRAY2RGB)
+
+    # Sharp horizontal crack crossing the arch shadow
+    cv2.line(rgb, (20, 240), (620, 240), (45, 45, 45), thickness=3, lineType=cv2.LINE_AA)
+
+    cfg = get_surface_preset("Building Wall / Plaster")
+    mask = predict(rgb, config=cfg, color_space="RGB")
+
+    crack_band = np.count_nonzero(mask[225:255, :])
+    arch_outside = np.count_nonzero(mask[:215, :]) + np.count_nonzero(mask[265:, :])
+    assert crack_band > 1000
+    assert arch_outside == 0

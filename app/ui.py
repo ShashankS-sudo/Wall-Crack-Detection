@@ -133,6 +133,18 @@ def render_sidebar(
         cfg.use_frangi = st.checkbox(
             "Multiscale Hessian / Frangi Filter", value=cfg.use_frangi
         )
+        cfg.suppress_soft_shadows = st.checkbox(
+            "Reject Cast / Relief Shadows (Sharpness Gate)",
+            value=cfg.suppress_soft_shadows,
+        )
+        if cfg.suppress_soft_shadows:
+            cfg.shadow_sharpness_ratio = st.slider(
+                "Shadow Sharpness Ratio Gate",
+                0.15,
+                0.65,
+                float(cfg.shadow_sharpness_ratio),
+                0.02,
+            )
         cfg.min_crack_contrast = st.slider(
             "Min Crack Contrast Threshold",
             8.0,

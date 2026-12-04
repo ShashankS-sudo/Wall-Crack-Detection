@@ -39,6 +39,9 @@ class DetectorConfig:
     frangi_sigmas: Tuple[float, ...] = (1.0, 2.0, 3.5)
     use_frangi: bool = True
     frangi_weight: float = 0.35
+    suppress_soft_shadows: bool = True
+    shadow_sharpness_floor: float = 18.0
+    shadow_sharpness_ratio: float = 0.36
     min_crack_contrast: float = 22.0
     high_sigma: float = 4.5
     low_sigma: float = 2.5
@@ -154,6 +157,39 @@ def _hysteresis_threshold(
     return np.where(mask, np.uint8(255), np.uint8(0))
 
 
+def _compute_shadow_suppression_gate(
+    base_gray: np.ndarray,
+    bh_all: np.ndarray,
+    scales: Tuple[int, ...],
+    sharpness_floor: float,
+    min_ratio: float,
+) -> np.ndarray:
+    """Suppress broad, soft-edged relief/cast shadows while preserving sharp cracks.
+
+    Genuine cracks exhibit steep, high-frequency valley edges (strong fine-scale
+    Black-Hat and narrow DoG response) relative to their total Black-Hat depth.
+    Wide cast shadows have smooth penumbras where large-scale Black-Hat is high
+    but fine-scale valley sharpness and fine-to-coarse ratio remain low.
+    """
+    fine_scales = tuple(s for s in scales if s <= 11) or (min(scales),)
+    bh_fine = _multiscale_blackhat(base_gray, fine_scales)
+
+    base_f = base_gray.astype(np.float32)
+    dog = np.maximum(
+        0.0,
+        cv2.GaussianBlur(base_f, (0, 0), 4.0) - cv2.GaussianBlur(base_f, (0, 0), 1.0),
+    )
+    sharp_local = 0.65 * bh_fine + 0.35 * (dog * 1.6)
+    sharp_env = cv2.dilate(
+        sharp_local, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    )
+
+    sharp_gate = np.clip((sharp_env - float(sharpness_floor)) / 18.0, 0.0, 1.0)
+    ratio = sharp_env / (bh_all + 5.0)
+    ratio_gate = np.clip((ratio - float(min_ratio)) / 0.20, 0.0, 1.0)
+    return sharp_gate * ratio_gate
+
+
 def detect_cracks_detailed(
     image: np.ndarray,
     config: Optional[DetectorConfig] = None,
@@ -185,6 +221,15 @@ def detect_cracks_detailed(
         combined = bh_raw * ((1.0 - w) + w * ridge_factor)
     else:
         combined = bh_raw
+
+    if cfg.suppress_soft_shadows:
+        combined = combined * _compute_shadow_suppression_gate(
+            base_gray=base_gray,
+            bh_all=bh_raw,
+            scales=cfg.blackhat_scales,
+            sharpness_floor=cfg.shadow_sharpness_floor,
+            min_ratio=cfg.shadow_sharpness_ratio,
+        )
 
     # Robust noise-floor estimation via Median Absolute Deviation (MAD)
     median_val = float(np.median(combined))
