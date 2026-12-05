@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 from skimage.filters import frangi
 
-from image_processing.postprocessing import morphological_refine
+from image_processing.postprocessing import bridge_crack_gaps, morphological_refine
 from image_processing.preprocessing import (
     ColorSpace,
     PreprocessedResult,
@@ -42,6 +42,10 @@ class DetectorConfig:
     suppress_soft_shadows: bool = True
     shadow_sharpness_floor: float = 18.0
     shadow_sharpness_ratio: float = 0.36
+    use_bilateral_symmetry: bool = True
+    use_directional_anisotropy: bool = True
+    enable_gap_bridging: bool = True
+    max_gap_bridge_px: int = 20
     min_crack_contrast: float = 22.0
     high_sigma: float = 4.5
     low_sigma: float = 2.5
@@ -49,8 +53,8 @@ class DetectorConfig:
     close_kernel_size: int = 3
     min_crack_area: int = 35
     filter_round_blobs: bool = True
-    max_round_solidity: float = 0.85
-    min_elongation: float = 1.6
+    max_round_solidity: float = 0.78
+    min_elongation: float = 2.0
 
 
 @dataclass
@@ -190,6 +194,81 @@ def _compute_shadow_suppression_gate(
     return sharp_gate * ratio_gate
 
 
+def _compute_bilateral_valley_symmetry(
+    base_gray: np.ndarray,
+    radii: Tuple[int, ...] = (3, 6, 10),
+) -> np.ndarray:
+    """Reject step edges & asymmetric relief shadows via opposing-side valley symmetry.
+
+    A genuine crack is darker than the surface on BOTH opposing normal sides
+    (min(I_+ - I_0, I_- - I_0) is large and symmetric). Step edges and relief
+    shadows have brightness drop on only one side or strong asymmetry.
+    """
+    base_f = base_gray.astype(np.float32)
+    ref = cv2.GaussianBlur(base_f, (3, 3), 0.8)
+    h, w = base_f.shape
+
+    directions = ((1, 0), (0, 1), (1, 1), (1, -1))
+    max_valley = np.zeros((h, w), dtype=np.float32)
+    max_sym = np.zeros((h, w), dtype=np.float32)
+
+    pad = max(radii)
+    padded = cv2.copyMakeBorder(ref, pad, pad, pad, pad, borderType=cv2.BORDER_REPLICATE)
+
+    for r in radii:
+        for dx, dy in directions:
+            ox, oy = dx * r, dy * r
+            side_pos = padded[pad + oy : pad + oy + h, pad + ox : pad + ox + w]
+            side_neg = padded[pad - oy : pad - oy + h, pad - ox : pad - ox + w]
+
+            d_pos = side_pos - base_f
+            d_neg = side_neg - base_f
+
+            valley = np.maximum(0.0, np.minimum(d_pos, d_neg))
+            stronger = np.maximum(1.0, np.maximum(d_pos, d_neg))
+            sym = valley / stronger
+
+            max_valley = np.maximum(max_valley, valley)
+            max_sym = np.maximum(max_sym, sym)
+
+    depth_gate = np.clip((max_valley - 6.0) / 14.0, 0.0, 1.0)
+    sym_gate = np.clip((max_sym - 0.18) / 0.30, 0.0, 1.0)
+    return depth_gate * sym_gate
+
+
+def _build_line_kernel(length: int, angle_deg: float) -> np.ndarray:
+    """Create a 2D binary linear structuring element rotated to angle_deg."""
+    k = max(5, int(length))
+    if k % 2 == 0:
+        k += 1
+    kernel = np.zeros((k, k), dtype=np.uint8)
+    center = k // 2
+    rad = np.deg2rad(angle_deg)
+    dx = np.cos(rad) * (k / 2.0)
+    dy = np.sin(rad) * (k / 2.0)
+    p1 = (int(round(center - dx)), int(round(center - dy)))
+    p2 = (int(round(center + dx)), int(round(center + dy)))
+    cv2.line(kernel, p1, p2, 1, thickness=1)
+    return kernel
+
+
+def _compute_directional_anisotropy(
+    base_gray: np.ndarray,
+    line_length: int = 13,
+) -> np.ndarray:
+    """Boost linear crack structures and dampen isotropic circular pores/specks."""
+    bh_dirs = []
+    for angle in (0.0, 45.0, 90.0, 135.0):
+        kern = _build_line_kernel(line_length, angle)
+        bh_dirs.append(cv2.morphologyEx(base_gray, cv2.MORPH_BLACKHAT, kern).astype(np.float32))
+
+    stacked = np.stack(bh_dirs, axis=0)
+    bh_max = np.max(stacked, axis=0)
+    bh_min = np.min(stacked, axis=0)
+    anisotropy = (bh_max - bh_min) / (bh_max + 8.0)
+    return 0.45 + 0.55 * np.clip(anisotropy / 0.45, 0.0, 1.0)
+
+
 def detect_cracks_detailed(
     image: np.ndarray,
     config: Optional[DetectorConfig] = None,
@@ -222,6 +301,12 @@ def detect_cracks_detailed(
     else:
         combined = bh_raw
 
+    if cfg.use_directional_anisotropy:
+        combined = combined * _compute_directional_anisotropy(base_gray)
+
+    if cfg.use_bilateral_symmetry:
+        combined = combined * _compute_bilateral_valley_symmetry(base_gray)
+
     if cfg.suppress_soft_shadows:
         combined = combined * _compute_shadow_suppression_gate(
             base_gray=base_gray,
@@ -252,6 +337,14 @@ def detect_cracks_detailed(
         max_round_solidity=cfg.max_round_solidity,
         min_elongation=cfg.min_elongation,
     )
+
+    if cfg.enable_gap_bridging:
+        working_mask = bridge_crack_gaps(
+            working_mask,
+            max_gap=cfg.max_gap_bridge_px,
+            response_map=np.clip(combined, 0, 255).astype(np.uint8),
+            min_gap_response=t_low * 0.30,
+        )
 
     orig_h, orig_w = image.shape[:2]
     work_h, work_w = working_mask.shape[:2]

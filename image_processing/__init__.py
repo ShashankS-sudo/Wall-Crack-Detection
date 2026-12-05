@@ -12,6 +12,7 @@ from image_processing.preprocessing import (
 )
 from image_processing.postprocessing import (
     SkeletonResult,
+    bridge_crack_gaps,
     morphological_refine,
     morphological_skeleton_lantuejoul,
     extract_skeleton,
@@ -35,6 +36,7 @@ __all__ = [
     "enhance_contrast",
     "preprocess_image",
     "SkeletonResult",
+    "bridge_crack_gaps",
     "morphological_refine",
     "morphological_skeleton_lantuejoul",
     "extract_skeleton",

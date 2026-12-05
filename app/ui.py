@@ -10,6 +10,7 @@ import streamlit as st
 
 from image_processing.crack_detector import DetectorConfig, get_surface_preset
 from image_processing.postprocessing import SkeletonMethod
+from steger_detection.detector import StegerConfig, get_steger_preset
 from measurement.calibration import (
     PAPER_DEFAULT_MU_MM_PER_PX,
     CalibrationInfo,
@@ -115,6 +116,13 @@ def render_sidebar(
     cfg = get_surface_preset(preset_name)
 
     with st.sidebar.expander("Preprocessing & Detection Tuning", expanded=False):
+        cfg.preprocessing.max_dimension = st.slider(
+            "Working Resolution Max Side (px)",
+            640,
+            2400,
+            int(cfg.preprocessing.max_dimension or 1400),
+            100,
+        )
         cfg.preprocessing.normalize_illumination = st.checkbox(
             "Illumination Normalization (Shadow Suppression)",
             value=cfg.preprocessing.normalize_illumination,
@@ -133,6 +141,14 @@ def render_sidebar(
         cfg.use_frangi = st.checkbox(
             "Multiscale Hessian / Frangi Filter", value=cfg.use_frangi
         )
+        cfg.use_directional_anisotropy = st.checkbox(
+            "Directional Anisotropy Filter",
+            value=cfg.use_directional_anisotropy,
+        )
+        cfg.use_bilateral_symmetry = st.checkbox(
+            "Dual-Sided Valley Symmetry (Step-Edge Rejection)",
+            value=cfg.use_bilateral_symmetry,
+        )
         cfg.suppress_soft_shadows = st.checkbox(
             "Reject Cast / Relief Shadows (Sharpness Gate)",
             value=cfg.suppress_soft_shadows,
@@ -144,6 +160,18 @@ def render_sidebar(
                 0.65,
                 float(cfg.shadow_sharpness_ratio),
                 0.02,
+            )
+        cfg.enable_gap_bridging = st.checkbox(
+            "Reconnect Collinear Crack Gaps",
+            value=cfg.enable_gap_bridging,
+        )
+        if cfg.enable_gap_bridging:
+            cfg.max_gap_bridge_px = st.slider(
+                "Max Gap Bridge Distance (px)",
+                5,
+                40,
+                int(cfg.max_gap_bridge_px),
+                1,
             )
         cfg.min_crack_contrast = st.slider(
             "Min Crack Contrast Threshold",
@@ -225,3 +253,146 @@ def render_sidebar(
     }
 
     return cfg, calibration, skeleton_method, view_opts
+
+
+def render_pipeline_sidebar(
+    image_shape: Optional[Tuple[int, int]] = None,
+) -> Tuple[str, object, CalibrationInfo, SkeletonMethod, Dict[str, bool]]:
+    """Render sidebar with detector-method switcher (Black-Hat vs Steger)."""
+    st.sidebar.header("0. Detection Technique")
+    method_label = st.sidebar.radio(
+        "Traditional DIP Method",
+        [
+            "Multiscale Black-Hat + Frangi (Original)",
+            "Steger + Bounded Minimal-Path (New)",
+        ],
+        index=0,
+    )
+
+    if method_label.startswith("Multiscale"):
+        cfg, calibration, skeleton_method, view_opts = render_sidebar(image_shape)
+        return "blackhat", cfg, calibration, skeleton_method, view_opts
+
+    st.sidebar.header("1. Surface & Steger Settings")
+    preset_name = st.sidebar.selectbox(
+        "Surface Category",
+        [
+            "General",
+            "Concrete",
+            "Building Wall / Plaster",
+            "Road / Asphalt",
+            "Structural (Beam/Column/Bridge)",
+        ],
+    )
+    scfg: StegerConfig = get_steger_preset(preset_name)
+
+    with st.sidebar.expander("Steger & Minimal-Path Tuning", expanded=False):
+        scfg.max_dimension = st.slider(
+            "Working Resolution Max Side (px)",
+            640,
+            2400,
+            int(scfg.max_dimension or 1400),
+            100,
+        )
+        scfg.min_saliency = st.slider(
+            "Min Steger Valley Saliency",
+            4.0,
+            40.0,
+            float(scfg.min_saliency),
+            0.5,
+        )
+        scfg.min_integral_contrast = st.slider(
+            "Min Integral-Image Contrast",
+            5.0,
+            45.0,
+            float(scfg.min_integral_contrast),
+            1.0,
+        )
+        scfg.max_link_gap = st.slider(
+            "Minimal-Path Max Link Gap (px)",
+            0,
+            60,
+            int(scfg.max_link_gap),
+            2,
+        )
+        scfg.min_path_pixels = st.slider(
+            "Min Crack Path Length (px)",
+            8,
+            120,
+            int(scfg.min_path_pixels),
+            2,
+        )
+        scfg.max_half_width = st.slider(
+            "Max Crack Half-Width Search (px)",
+            4.0,
+            25.0,
+            float(scfg.max_half_width),
+            1.0,
+        )
+
+    st.sidebar.header("2. Skeleton & Measurement")
+    skel_choice = st.sidebar.radio(
+        "Skeletonization Mode",
+        ["Refined Single-Pixel (Eqs. 16–18 + Thinning)", "Pure Lantuéjoul (Eqs. 16–18)"],
+        index=0,
+    )
+    skeleton_method: SkeletonMethod = (
+        "refined" if skel_choice.startswith("Refined") else "lantuejoul"
+    )
+
+    st.sidebar.header("3. Spatial Calibration")
+    cal_mode = st.sidebar.radio(
+        "Calibration Mode",
+        [
+            "Uncalibrated (Pixels)",
+            f"Paper Default ({PAPER_DEFAULT_MU_MM_PER_PX} mm/px)",
+            "Manual Scale (mm/px)",
+            "Manual 2-Point Ruler Calibration",
+        ],
+        index=0,
+    )
+
+    if cal_mode == "Uncalibrated (Pixels)":
+        calibration = uncalibrated()
+    elif cal_mode.startswith("Paper Default"):
+        calibration = paper_default_calibration()
+    elif cal_mode == "Manual Scale (mm/px)":
+        mu_val = st.sidebar.number_input(
+            "Scale factor μ (mm per pixel)",
+            min_value=0.001,
+            max_value=100.0,
+            value=0.92,
+            step=0.01,
+            format="%.4f",
+        )
+        calibration = calibrate_from_scale(mu_val)
+    else:
+        max_h, max_w = image_shape if image_shape else (480, 640)
+        c1, c2 = st.sidebar.columns(2)
+        x1 = c1.number_input("Ruler X1", 0, max_w - 1, min(40, max_w - 1))
+        y1 = c2.number_input("Ruler Y1", 0, max_h - 1, min(432, max_h - 1))
+        x2 = c1.number_input("Ruler X2", 0, max_w - 1, min(240, max_w - 1))
+        y2 = c2.number_input("Ruler Y2", 0, max_h - 1, min(432, max_h - 1))
+        real_mm = st.sidebar.number_input(
+            "Known Ruler Length (mm)", min_value=0.1, max_value=10000.0, value=100.0
+        )
+        try:
+            calibration = calibrate_from_ruler((x1, y1), (x2, y2), real_mm)
+            st.sidebar.info(
+                f"Computed μ = {calibration.scale:.4f} mm/px "
+                f"({calibration.ruler_distance_px:.1f} px)"
+            )
+        except ValueError as exc:
+            st.sidebar.error(str(exc))
+            calibration = uncalibrated()
+
+    st.sidebar.header("4. Overlay Display")
+    view_opts = {
+        "show_skeleton": st.sidebar.checkbox("Show Skeleton", value=True),
+        "show_width_lines": st.sidebar.checkbox(
+            "Show Eq. (19) Width Lines", value=True
+        ),
+        "show_bboxes": st.sidebar.checkbox("Show Eq. (22) Bounding Boxes", value=True),
+    }
+
+    return "steger", scfg, calibration, skeleton_method, view_opts

@@ -1,0 +1,179 @@
+"""High-level Steger + Bounded Minimal-Path crack detector interface.
+
+Provides `predict(image) -> segmentation_mask` matching CRACK VISION's module
+integration contract, using zero AI/ML.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from image_processing.preprocessing import ColorSpace, resize_image, to_grayscale
+from steger_detection.minimal_path import fill_crack_width_to_edges, link_crack_paths
+from steger_detection.steger_ridge import StegerValleyMap, compute_steger_valley_response
+
+
+@dataclass
+class StegerConfig:
+    """Configuration for Steger + Bounded Minimal-Path crack detection."""
+
+    surface_preset: str = "General"
+    max_dimension: Optional[int] = 1400
+    sigmas: Tuple[float, ...] = (1.2, 2.2, 3.5)
+    integral_window: int = 51
+    zero_cross_tol: float = 0.60
+    min_saliency: float = 16.0
+    mad_sigma: float = 4.0
+    min_integral_contrast: float = 18.0
+    max_link_gap: int = 28
+    max_mean_path_cost: float = 6.5
+    min_path_pixels: int = 24
+    max_half_width: float = 12.0
+    min_wall_rise: float = 8.0
+
+
+@dataclass
+class StegerDetectionResult:
+    """Detailed outputs from Steger + Bounded Minimal-Path crack detection."""
+
+    mask: np.ndarray  # Final binary mask (0 / 255) at original input resolution
+    working_mask: np.ndarray  # Binary mask at working resolution
+    centerline_mask: np.ndarray  # Linked Steger centerline mask (0 / 255)
+    saliency_map: np.ndarray  # Normalized uint8 visualization of Steger saliency
+    integral_contrast_map: np.ndarray  # Normalized uint8 integral-image contrast
+    gray: np.ndarray  # Working grayscale image
+    valley: StegerValleyMap
+
+
+_STEGER_PRESETS: Dict[str, Dict[str, object]] = {
+    "General": {
+        "sigmas": (1.2, 2.2, 3.5),
+        "min_saliency": 16.0,
+        "mad_sigma": 4.0,
+        "min_integral_contrast": 18.0,
+        "min_path_pixels": 24,
+    },
+    "Concrete": {
+        "sigmas": (1.4, 2.5, 4.0),
+        "min_saliency": 17.0,
+        "mad_sigma": 4.2,
+        "min_integral_contrast": 18.0,
+        "min_path_pixels": 28,
+    },
+    "Building Wall / Plaster": {
+        "sigmas": (1.0, 1.8, 3.0),
+        "min_saliency": 15.0,
+        "mad_sigma": 3.8,
+        "min_integral_contrast": 16.0,
+        "min_path_pixels": 22,
+    },
+    "Road / Asphalt": {
+        "sigmas": (1.5, 2.6, 4.2),
+        "min_saliency": 18.0,
+        "mad_sigma": 4.5,
+        "min_integral_contrast": 20.0,
+        "min_path_pixels": 32,
+    },
+    "Structural (Beam/Column/Bridge)": {
+        "sigmas": (1.2, 2.2, 3.5),
+        "min_saliency": 16.0,
+        "mad_sigma": 4.0,
+        "min_integral_contrast": 18.0,
+        "min_path_pixels": 24,
+    },
+}
+
+
+def get_steger_preset(name: str = "General") -> StegerConfig:
+    """Return a StegerConfig tuned for the selected surface category."""
+    preset = _STEGER_PRESETS.get(name, _STEGER_PRESETS["General"])
+    return StegerConfig(
+        surface_preset=name if name in _STEGER_PRESETS else "General",
+        sigmas=tuple(preset["sigmas"]),  # type: ignore[arg-type]
+        min_saliency=float(preset["min_saliency"]),
+        mad_sigma=float(preset["mad_sigma"]),
+        min_integral_contrast=float(preset["min_integral_contrast"]),
+        min_path_pixels=int(preset["min_path_pixels"]),
+    )
+
+
+def detect_cracks_steger(
+    image: np.ndarray,
+    config: Optional[StegerConfig] = None,
+    color_space: ColorSpace = "BGR",
+) -> StegerDetectionResult:
+    """Run Steger Valley + Bounded Minimal-Path + Edge-to-Edge Fill detection."""
+    cfg = config or StegerConfig()
+    resized, _ = resize_image(image, max_dimension=cfg.max_dimension)
+    gray = to_grayscale(resized, color_space=color_space)
+
+    valley = compute_steger_valley_response(
+        gray,
+        sigmas=cfg.sigmas,
+        integral_window=cfg.integral_window,
+        zero_cross_tol=cfg.zero_cross_tol,
+    )
+
+    # Adaptive MAD threshold on Steger valley saliency
+    sal = valley.saliency_map
+    med = float(np.median(sal))
+    mad = float(np.median(np.abs(sal - med))) * 1.4826
+    sal_thresh = max(cfg.min_saliency, med + cfg.mad_sigma * max(mad, 1.0))
+
+    seed_mask = (
+        valley.centerline_seeds
+        & (sal >= sal_thresh)
+        & (valley.integral_contrast >= cfg.min_integral_contrast)
+    )
+
+    centerline_mask = link_crack_paths(
+        seed_mask=seed_mask,
+        valley=valley,
+        max_link_gap=cfg.max_link_gap,
+        max_mean_path_cost=cfg.max_mean_path_cost,
+        min_path_pixels=cfg.min_path_pixels,
+    )
+
+    working_mask = fill_crack_width_to_edges(
+        gray=gray,
+        centerline_mask=centerline_mask,
+        valley=valley,
+        max_half_width=cfg.max_half_width,
+        min_wall_rise=cfg.min_wall_rise,
+    )
+
+    orig_h, orig_w = image.shape[:2]
+    work_h, work_w = working_mask.shape[:2]
+    if (orig_h, orig_w) != (work_h, work_w):
+        final_mask = cv2.resize(
+            working_mask, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST
+        )
+    else:
+        final_mask = working_mask.copy()
+
+    sal_max = max(1.0, float(np.percentile(sal, 99.5)))
+    sal_u8 = np.clip((sal / sal_max) * 255.0, 0, 255).astype(np.uint8)
+    con_u8 = np.clip(valley.integral_contrast * 3.0, 0, 255).astype(np.uint8)
+
+    return StegerDetectionResult(
+        mask=final_mask,
+        working_mask=working_mask,
+        centerline_mask=centerline_mask,
+        saliency_map=sal_u8,
+        integral_contrast_map=con_u8,
+        gray=gray,
+        valley=valley,
+    )
+
+
+def predict(
+    image: np.ndarray,
+    config: Optional[StegerConfig] = None,
+    color_space: ColorSpace = "BGR",
+) -> np.ndarray:
+    """Module Integration Contract: predict(image) -> binary segmentation_mask (0/255)."""
+    return detect_cracks_steger(image, config=config, color_space=color_space).mask

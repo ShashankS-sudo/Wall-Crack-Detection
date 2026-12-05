@@ -58,9 +58,9 @@ def morphological_refine(
     close_kernel_size: int = 3,
     min_area: int = 35,
     filter_round_blobs: bool = True,
-    max_round_solidity: float = 0.85,
-    min_elongation: float = 1.6,
-    round_blob_area_threshold: int = 120,
+    max_round_solidity: float = 0.78,
+    min_elongation: float = 2.0,
+    round_blob_area_threshold: int = 80,
 ) -> np.ndarray:
     """Clean a binary crack mask using morphological opening/closing and CC filtering.
 
@@ -225,3 +225,140 @@ def extract_contours(binary_mask: np.ndarray) -> List[np.ndarray]:
     mask = _ensure_binary_uint8(binary_mask)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     return list(contours)
+
+
+def _endpoint_outward_tangent(
+    comp_skel_pts_xy: np.ndarray,
+    endpoint_xy: Tuple[int, int],
+    radius: int = 8,
+) -> Tuple[float, float]:
+    """Compute unit vector pointing outward from the crack body at an endpoint."""
+    ex, ey = endpoint_xy
+    dx = comp_skel_pts_xy[:, 0] - ex
+    dy = comp_skel_pts_xy[:, 1] - ey
+    dist2 = dx * dx + dy * dy
+    local = comp_skel_pts_xy[(dist2 > 0) & (dist2 <= radius * radius)]
+    if len(local) == 0:
+        return (0.0, 0.0)
+    mean_x = float(np.mean(local[:, 0]))
+    mean_y = float(np.mean(local[:, 1]))
+    vx = float(ex) - mean_x
+    vy = float(ey) - mean_y
+    norm = float(np.hypot(vx, vy))
+    if norm < 1e-6:
+        return (0.0, 0.0)
+    return (vx / norm, vy / norm)
+
+
+def bridge_crack_gaps(
+    binary_mask: np.ndarray,
+    max_gap: int = 20,
+    min_cosine_alignment: float = 0.78,
+    response_map: np.ndarray | None = None,
+    min_gap_response: float = 0.0,
+    bridge_thickness: int = 2,
+) -> np.ndarray:
+    """Reconnect collinear broken crack segments across small gaps using skeleton tangents.
+
+    Args:
+        binary_mask: Refined binary crack mask (0 / 255).
+        max_gap: Maximum Euclidean gap distance (px) between two component endpoints.
+        min_cosine_alignment: Minimum cos(angle) alignment of both outward tangents
+            with the bridging vector (~0.78 corresponds to ~38 deg tolerance).
+        response_map: Optional grayscale crack response map (0..255) to verify weak
+            crack continuity across longer gaps.
+        min_gap_response: Minimum mean response along a gap (> max_gap * 0.5) when
+            response_map is supplied.
+        bridge_thickness: Line thickness in pixels for drawn bridges.
+
+    Returns:
+        Binary uint8 mask (0 / 255) with collinear crack gaps bridged.
+    """
+    mask = _ensure_binary_uint8(binary_mask)
+    if not np.any(mask) or max_gap < 2:
+        return mask
+
+    num_labels, labels = cv2.connectedComponents(mask, connectivity=8)
+    if num_labels <= 2:
+        # 0 or 1 foreground component: nothing between separate components to bridge
+        return mask
+
+    skel_bool = skimage_skeletonize(mask > 0)
+    skel_01 = skel_bool.astype(np.uint8)
+    neighbor_kernel = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+    n_counts = cv2.filter2D(
+        skel_01, ddepth=-1, kernel=neighbor_kernel, borderType=cv2.BORDER_CONSTANT
+    )
+    endpoints_mask = (skel_01 > 0) & (n_counts == 1)
+
+    ey, ex = np.where(endpoints_mask)
+    if ex.size < 2:
+        return mask
+
+    # Collect component skeleton coordinates and endpoint tangent vectors
+    comp_pts: dict[int, np.ndarray] = {}
+    endpoints: List[Tuple[int, int, int, float, float]] = []
+    for px, py in zip(ex.tolist(), ey.tolist()):
+        comp_id = int(labels[py, px])
+        if comp_id <= 0:
+            continue
+        if comp_id not in comp_pts:
+            cys, cxs = np.where((labels == comp_id) & skel_bool)
+            comp_pts[comp_id] = np.column_stack((cxs, cys))
+        ux, uy = _endpoint_outward_tangent(comp_pts[comp_id], (px, py))
+        if ux == 0.0 and uy == 0.0:
+            continue
+        endpoints.append((comp_id, px, py, ux, uy))
+
+    if len(endpoints) < 2:
+        return mask
+
+    bridged = mask.copy()
+    used_endpoints: set[int] = set()
+    candidate_pairs: List[Tuple[float, int, int]] = []
+
+    for i in range(len(endpoints)):
+        c1, x1, y1, u1x, u1y = endpoints[i]
+        for j in range(i + 1, len(endpoints)):
+            c2, x2, y2, u2x, u2y = endpoints[j]
+            if c1 == c2:
+                continue
+            dx = float(x2 - x1)
+            dy = float(y2 - y1)
+            dist = float(np.hypot(dx, dy))
+            if dist < 2.0 or dist > float(max_gap):
+                continue
+
+            vx, vy = dx / dist, dy / dist
+            align1 = u1x * vx + u1y * vy
+            align2 = -(u2x * vx + u2y * vy)
+            if align1 >= min_cosine_alignment and align2 >= min_cosine_alignment:
+                if response_map is not None and min_gap_response > 0 and dist > max_gap * 0.5:
+                    n_steps = max(3, int(round(dist)))
+                    xs = np.clip(
+                        np.round(np.linspace(x1, x2, n_steps)).astype(int),
+                        0,
+                        mask.shape[1] - 1,
+                    )
+                    ys = np.clip(
+                        np.round(np.linspace(y1, y2, n_steps)).astype(int),
+                        0,
+                        mask.shape[0] - 1,
+                    )
+                    if float(np.mean(response_map[ys, xs])) < min_gap_response:
+                        continue
+                # Prefer closer and better-aligned bridges
+                score = dist / max(0.1, 0.5 * (align1 + align2))
+                candidate_pairs.append((score, i, j))
+
+    candidate_pairs.sort(key=lambda item: item[0])
+    for _, i, j in candidate_pairs:
+        if i in used_endpoints or j in used_endpoints:
+            continue
+        _, x1, y1, _, _ = endpoints[i]
+        _, x2, y2, _, _ = endpoints[j]
+        cv2.line(bridged, (x1, y1), (x2, y2), 255, thickness=max(1, int(bridge_thickness)))
+        used_endpoints.add(i)
+        used_endpoints.add(j)
+
+    return bridged

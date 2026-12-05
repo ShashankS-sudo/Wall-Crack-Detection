@@ -20,7 +20,7 @@ ColorSpace = Literal["BGR", "RGB", "GRAY"]
 class PreprocessingConfig:
     """Configuration for traditional image preprocessing."""
 
-    max_dimension: Optional[int] = 1024
+    max_dimension: Optional[int] = 1400
     normalize_illumination: bool = True
     illumination_kernel_size: int = 51
     denoise_method: DenoiseMethod = "bilateral"

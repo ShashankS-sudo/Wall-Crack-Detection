@@ -12,9 +12,10 @@ from app.report_generator import (
     generate_csv_report,
 )
 from app.results import create_highlighted_overlay, render_metrics_and_formulas
-from app.ui import DEMO_SAMPLE_NAMES, generate_demo_image, render_sidebar
+from app.ui import DEMO_SAMPLE_NAMES, generate_demo_image, render_pipeline_sidebar
 from image_processing.crack_detector import detect_cracks_detailed
 from measurement.crack_measurement import measure_cracks
+from steger_detection.detector import detect_cracks_steger
 
 st.set_page_config(
     page_title="CRACK VISION | DIP Crack Detection & Measurement",
@@ -58,21 +59,27 @@ if image_rgb is None:
     st.info("Upload an image above or switch to **Built-in Test Sample** to begin.")
     st.stop()
 
-cfg, calibration, skeleton_method, view_opts = render_sidebar(
+detector_method, cfg, calibration, skeleton_method, view_opts = render_pipeline_sidebar(
     image_shape=image_rgb.shape[:2]
 )
 
 with st.spinner("Running traditional DIP preprocessing, detection, and measurements..."):
     try:
-        detection = detect_cracks_detailed(image_rgb, config=cfg, color_space="RGB")
+        if detector_method == "steger":
+            steger_res = detect_cracks_steger(image_rgb, config=cfg, color_space="RGB")
+            mask = steger_res.mask
+        else:
+            detection = detect_cracks_detailed(image_rgb, config=cfg, color_space="RGB")
+            mask = detection.mask
+
         summary = measure_cracks(
-            detection.mask,
+            mask,
             calibration=calibration,
             skeleton_method=skeleton_method,
         )
         overlay_rgb = create_highlighted_overlay(
             image_rgb,
-            detection.mask,
+            mask,
             summary=summary,
             show_skeleton=view_opts["show_skeleton"],
             show_width_lines=view_opts["show_width_lines"],
@@ -101,29 +108,48 @@ with tab_main:
         st.image(image_rgb, width="stretch")
     with col2:
         st.markdown("**Binary Segmentation Mask (0 / 255)**")
-        st.image(detection.mask, clamp=True, width="stretch")
+        st.image(mask, clamp=True, width="stretch")
     with col3:
         st.markdown("**Crack-Highlighted Overlay & Width Lines**")
         st.image(overlay_rgb, width="stretch")
 
 with tab_steps:
-    p1, p2, p3, p4 = st.columns(4)
-    with p1:
-        st.markdown("**Grayscale**")
-        st.image(detection.preprocessed.gray, clamp=True, width="stretch")
-    with p2:
-        st.markdown("**Illumination Normalized**")
-        st.image(
-            detection.preprocessed.illumination_corrected,
-            clamp=True,
-            width="stretch",
-        )
-    with p3:
-        st.markdown("**CLAHE Enhanced**")
-        st.image(detection.preprocessed.enhanced, clamp=True, width="stretch")
-    with p4:
-        st.markdown("**Multiscale DIP Response**")
-        st.image(detection.response_map, clamp=True, width="stretch")
+    if detector_method == "steger":
+        p1, p2, p3, p4 = st.columns(4)
+        with p1:
+            st.markdown("**Grayscale**")
+            st.image(steger_res.gray, clamp=True, width="stretch")
+        with p2:
+            st.markdown("**Integral-Image Local Contrast**")
+            st.image(
+                steger_res.integral_contrast_map,
+                clamp=True,
+                width="stretch",
+            )
+        with p3:
+            st.markdown("**Steger Valley Saliency**")
+            st.image(steger_res.saliency_map, clamp=True, width="stretch")
+        with p4:
+            st.markdown("**Minimal-Path Linked Centerline**")
+            st.image(steger_res.centerline_mask, clamp=True, width="stretch")
+    else:
+        p1, p2, p3, p4 = st.columns(4)
+        with p1:
+            st.markdown("**Grayscale**")
+            st.image(detection.preprocessed.gray, clamp=True, width="stretch")
+        with p2:
+            st.markdown("**Illumination Normalized**")
+            st.image(
+                detection.preprocessed.illumination_corrected,
+                clamp=True,
+                width="stretch",
+            )
+        with p3:
+            st.markdown("**CLAHE Enhanced**")
+            st.image(detection.preprocessed.enhanced, clamp=True, width="stretch")
+        with p4:
+            st.markdown("**Multiscale DIP Response**")
+            st.image(detection.response_map, clamp=True, width="stretch")
 
     s1, s2 = st.columns(2)
     with s1:
@@ -139,7 +165,7 @@ with tab_table:
 
     csv_text = generate_csv_report(summary, image_name=image_name)
     overlay_bytes = encode_image_png(overlay_rgb)
-    mask_bytes = encode_image_png(detection.mask)
+    mask_bytes = encode_image_png(mask)
 
     d1, d2, d3 = st.columns(3)
     d1.download_button(
