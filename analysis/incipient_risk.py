@@ -122,12 +122,15 @@ def analyze_incipient_damage(
     coherence, _, grad_energy = compute_structure_tensor_coherence(gray)
     fine_bh = _fine_valley_response(gray)
 
+    fine_norm = np.clip((fine_bh - 4.0) / 22.0, 0.0, 1.0)
     if subthreshold_response is not None:
         sub_f = subthreshold_response.astype(np.float32)
-        sub_scale = max(18.0, float(np.percentile(sub_f, 99.5)))
-        valley_norm = np.clip(sub_f / sub_scale, 0.0, 1.0)
+        unconfirmed_vals = sub_f[~confirmed_excl]
+        ref_pct = float(np.percentile(unconfirmed_vals, 99.5)) if unconfirmed_vals.size > 0 else 18.0
+        sub_scale = min(45.0, max(18.0, ref_pct))
+        valley_norm = np.maximum(fine_norm, np.clip(sub_f / sub_scale, 0.0, 1.0))
     else:
-        valley_norm = np.clip((fine_bh - 4.0) / 22.0, 0.0, 1.0)
+        valley_norm = fine_norm
 
     # Combine fine valley depth with directional structure-tensor coherence
     # (filters out isotropic surface grain while preserving faint linear precursors)

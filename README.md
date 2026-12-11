@@ -32,21 +32,31 @@ CRACK VISION identifies, highlights, analyzes, and measures cracks across concre
 ```text
 CRACK_VISION/
 ├── image_processing/
-│   ├── preprocessing.py      # Resize, grayscale, illumination normalization, denoise, CLAHE
-│   ├── crack_detector.py     # Multiscale Black-Hat + Hessian/Frangi + MAD hysteresis predict(image)
-│   └── postprocessing.py     # Morphology, CC stain filtering, Eqs. (16)-(18) skeletonization
+│   ├── preprocessing.py      # Resize, grayscale, Morphological/Retinex illumination, glare clamp, CIELAB stain veto, CLAHE
+│   ├── crack_detector.py     # Multiscale Black-Hat + Frangi + Log-Gabor phase congruency + Local SNR + MAD hysteresis
+│   └── postprocessing.py     # Morphology, periodic grid suppression, T-junction bridging, spur pruning, Eqs. (16)-(18) skeleton
+├── steger_detection/
+│   ├── steger_ridge.py       # Integral-image contrast/SNR, Steger sub-pixel Hessian valley, dual-wall symmetry & sharpness gate
+│   ├── minimal_path.py       # A* bounded minimal-path linking (endpoint & T-junction) and edge-to-edge width fill
+│   └── detector.py           # Steger + Minimal-Path predict(image) interface
+├── analysis/
+│   ├── incipient_risk.py     # Structure-tensor coherence, sub-threshold proto-cracks, crazing density & spalling halos
+│   ├── propagation.py        # Crack-tip forward-cone trajectories & coalescence risk alerts
+│   └── temporal_growth.py    # ORB/SIFT + RANSAC homography alignment & T1->T2 growth tracking
 ├── measurement/
-│   ├── calibration.py        # Pixel mode, paper default (0.92 mm/px), manual 2-point ruler
-│   └── crack_measurement.py  # Eqs. (19)-(22) measure_cracks(segmentation_mask, calibration)
+│   ├── calibration.py        # Pixel mode, paper default (0.92 mm/px), 2-point ruler, 4-point perspective homography
+│   └── crack_measurement.py  # Eqs. (19)-(22), Euclidean diagonal arc-length, severity bands & risk scoring
+├── scripts/
+│   └── benchmark_dataset.py  # Real-dataset throughput/ablation & synthetic GT precision/recall/IoU audit
 ├── app/
-│   ├── ui.py                 # Sidebar controls & built-in synthetic test samples
-│   ├── results.py            # Overlay visualization & live formula breakdown
-│   └── report_generator.py   # Pandas CSV & PNG export
+│   ├── ui.py                 # Sidebar controls, calibration UI & built-in synthetic test samples
+│   ├── results.py            # Measurement overlay, potential-development overlay & formula breakdown
+│   └── report_generator.py   # Pandas CSV (geometry + risk) & PNG export
 ├── model/                    # Deferred (U-Net placeholder)
 ├── training/                 # Deferred (Training scripts placeholder)
 ├── dataset/                  # Dataset & masks folder
 ├── outputs/                  # Generated outputs
-├── tests/                    # Unit and integration tests
+├── tests/                    # Unit, integration, potential-development & benchmark tests
 ├── streamlit_app.py          # Main Streamlit entry point
 └── requirements.txt
 ```
@@ -67,7 +77,11 @@ CRACK_VISION/
    ```powershell
    python -m pytest -v
    ```
-4. Launch the Streamlit web application:
+4. Run the reproducible DIP benchmark & synthetic ground-truth audit:
+   ```powershell
+   python -m scripts.benchmark_dataset --limit 8 --ablation --synthetic-eval
+   ```
+5. Launch the Streamlit web application:
    ```powershell
    python -m streamlit run streamlit_app.py
    ```
