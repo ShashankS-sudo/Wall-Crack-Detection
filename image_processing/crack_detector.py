@@ -19,11 +19,16 @@ from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from image_processing.postprocessing import bridge_crack_gaps, morphological_refine
+from image_processing.postprocessing import (
+    bridge_crack_gaps,
+    morphological_refine,
+    suppress_periodic_grid_joints,
+)
 from image_processing.preprocessing import (
     ColorSpace,
     PreprocessedResult,
     PreprocessingConfig,
+    compute_chromatic_stain_gate,
     preprocess_image,
 )
 
@@ -38,11 +43,16 @@ class DetectorConfig:
     frangi_sigmas: Tuple[float, ...] = (1.0, 2.0, 3.5)
     use_frangi: bool = True
     frangi_weight: float = 0.35
+    use_phase_congruency: bool = True
+    phase_congruency_weight: float = 0.25
+    use_local_snr: bool = True
+    use_chromatic_stain_veto: bool = True
     suppress_soft_shadows: bool = True
     shadow_sharpness_floor: float = 18.0
     shadow_sharpness_ratio: float = 0.36
     use_bilateral_symmetry: bool = True
     use_directional_anisotropy: bool = True
+    suppress_periodic_joints: bool = True
     enable_gap_bridging: bool = True
     max_gap_bridge_px: int = 20
     min_crack_contrast: float = 22.0
@@ -325,6 +335,137 @@ def _fast_frangi_dark_ridges(
     return max_resp
 
 
+def _compute_local_snr_gate(
+    base_gray: np.ndarray,
+    bh_raw: np.ndarray,
+    window_size: int = 45,
+) -> np.ndarray:
+    """Spatially adaptive local SNR gate to suppress rough texture clutter.
+
+    Normalizes valley depth (Black-Hat response) by local neighborhood standard
+    deviation via O(1) integral box filtering, keeping smooth-wall hairlines sharp
+    while dampening random aggregate specks on rough concrete.
+    """
+    k = max(15, int(window_size))
+    if k % 2 == 0:
+        k += 1
+    gray_f = base_gray.astype(np.float32)
+    mean = cv2.boxFilter(gray_f, ddepth=-1, ksize=(k, k), borderType=cv2.BORDER_REPLICATE)
+    sq_mean = cv2.boxFilter(
+        gray_f * gray_f, ddepth=-1, ksize=(k, k), borderType=cv2.BORDER_REPLICATE
+    )
+    local_std = np.sqrt(np.maximum(0.0, sq_mean - mean * mean))
+    local_snr = bh_raw / np.maximum(local_std, 6.0)
+    return np.clip((local_snr - 0.55) / 0.90, 0.25, 1.0).astype(np.float32)
+
+
+def _compute_log_gabor_valley_response(
+    gray: np.ndarray,
+    wavelengths: Tuple[float, ...] = (6.0, 14.0, 28.0),
+    n_orientations: int = 4,
+    sigma_on_f: float = 0.55,
+) -> np.ndarray:
+    """Compute contrast-invariant Log-Gabor dark-valley phase symmetry (0..1, no AI/ML).
+
+    At a dark crack valley, the even-symmetric Log-Gabor response is strongly negative
+    and the odd-symmetric (step-edge) response is near zero across scales, whereas step
+    edges produce high odd-symmetric energy and low phase symmetry.
+    """
+    orig_h, orig_w = gray.shape
+    scale_down = max(orig_h, orig_w) > 700
+    if scale_down:
+        work_w, work_h = max(64, orig_w // 2), max(64, orig_h // 2)
+        work_gray = cv2.resize(gray, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        eff_wavelengths = tuple(max(3.0, wl * 0.5) for wl in wavelengths)
+    else:
+        work_h, work_w = orig_h, orig_w
+        work_gray = gray
+        eff_wavelengths = wavelengths
+
+    # Pad to smooth OpenCV optimal DFT dimensions (avoids Bluestein prime-size slowdowns)
+    fh = cv2.getOptimalDFTSize(work_h)
+    fw = cv2.getOptimalDFTSize(work_w)
+    img_f = work_gray.astype(np.float32)
+    img_f = img_f - float(np.mean(img_f))
+    if fh != work_h or fw != work_w:
+        img_pad = cv2.copyMakeBorder(
+            img_f, 0, fh - work_h, 0, fw - work_w, borderType=cv2.BORDER_REFLECT_101
+        )
+    else:
+        img_pad = img_f
+
+    h, w = img_pad.shape
+    img_fft = np.fft.rfft2(img_pad)
+
+    fy = np.fft.fftfreq(h).astype(np.float32)[:, None]
+    fx = np.fft.rfftfreq(w).astype(np.float32)[None, :]
+    radius = np.hypot(fx, fy)
+    radius[0, 0] = 1.0
+    theta = np.arctan2(fy, fx)
+
+    # Smooth low-pass cutoff at Nyquist to prevent high-frequency checkerboard ringing
+    lp_cutoff = 1.0 / (1.0 + (radius / 0.45) ** 8)
+
+    log_sigma = float(np.log(sigma_on_f))
+    inv_2log_s2 = 1.0 / (2.0 * log_sigma * log_sigma)
+    ang_sigma = float(np.pi / max(1, n_orientations)) * 0.85
+    inv_2ang_s2 = 1.0 / (2.0 * ang_sigma * ang_sigma)
+
+    radial_filters = []
+    for wl in eff_wavelengths:
+        f0 = 1.0 / max(2.5, float(wl))
+        log_rad = np.log(np.maximum(radius, 1e-6) / f0)
+        rf = np.exp(-(log_rad * log_rad) * inv_2log_s2) * lp_cutoff
+        rf[0, 0] = 0.0
+        radial_filters.append(rf.astype(np.float32))
+
+    total_energy = np.zeros((h, w), dtype=np.float32)
+    total_amp = np.zeros((h, w), dtype=np.float32)
+
+    for o in range(n_orientations):
+        ang = float(o) * np.pi / float(n_orientations)
+        cos_a = float(np.cos(ang))
+        sin_a = float(np.sin(ang))
+
+        # Symmetric angular envelope covering both +ang and (ang + pi) for real even filter
+        dtheta1 = np.arctan2(np.sin(theta - ang), np.cos(theta - ang))
+        dtheta2 = np.arctan2(np.sin(theta - (ang + np.pi)), np.cos(theta - (ang + np.pi)))
+        spread = np.exp(-(dtheta1 * dtheta1) * inv_2ang_s2) + np.exp(
+            -(dtheta2 * dtheta2) * inv_2ang_s2
+        )
+        sgn = np.where(fx * cos_a + fy * sin_a >= 0.0, 1.0, -1.0).astype(np.float32)
+
+        e_sum = np.zeros((h, w), dtype=np.float32)
+        o_sum = np.zeros((h, w), dtype=np.float32)
+        a_sum = np.zeros((h, w), dtype=np.float32)
+        noise_floor = 0.0
+
+        for idx, rf in enumerate(radial_filters):
+            g_even = (rf * spread).astype(np.float32)
+            g_odd_spec = (1j * sgn * g_even).astype(np.complex64)
+            even_spatial = np.fft.irfft2(img_fft * g_even, s=(h, w)).astype(np.float32)
+            odd_spatial = np.fft.irfft2(img_fft * g_odd_spec, s=(h, w)).astype(np.float32)
+
+            amp = np.hypot(even_spatial, odd_spatial)
+            if idx == 0:
+                noise_floor = max(1.0, float(np.median(amp)) * 2.2)
+
+            # Dark valley -> even_spatial is negative -> -even_spatial is positive
+            e_sum += -even_spatial
+            o_sum += odd_spatial
+            a_sum += amp
+
+        energy = np.maximum(0.0, e_sum - np.abs(o_sum) - noise_floor)
+        total_energy += energy
+        total_amp += a_sum
+
+    pc = np.clip(total_energy / (total_amp + 1e-4), 0.0, 1.0).astype(np.float32)
+    pc_crop = pc[:work_h, :work_w]
+    if scale_down:
+        return cv2.resize(pc_crop, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+    return pc_crop
+
+
 def detect_cracks_detailed(
     image: np.ndarray,
     config: Optional[DetectorConfig] = None,
@@ -349,6 +490,21 @@ def detect_cracks_detailed(
         combined = bh_raw * ((1.0 - w) + w * ridge_factor)
     else:
         combined = bh_raw
+
+    if cfg.use_phase_congruency and np.max(bh_raw) > cfg.min_crack_contrast * 0.35:
+        pc_dark = _compute_log_gabor_valley_response(base_gray)
+        pw = float(np.clip(cfg.phase_congruency_weight, 0.0, 0.5))
+        # Multiplicatively boost phase-symmetric dark valleys without inflating flat background
+        pc_factor = np.clip((pc_dark - 0.15) / 0.55, 0.0, 1.0)
+        combined = combined * ((1.0 - 0.20 * pw) + (0.60 * pw) * pc_factor)
+
+    if cfg.use_local_snr:
+        combined = combined * _compute_local_snr_gate(base_gray, bh_raw)
+
+    if cfg.use_chromatic_stain_veto:
+        combined = combined * compute_chromatic_stain_gate(
+            pre.resized, color_space=color_space
+        )
 
     if cfg.use_directional_anisotropy:
         combined = combined * _compute_directional_anisotropy(base_gray)
@@ -386,6 +542,19 @@ def detect_cracks_detailed(
         max_round_solidity=cfg.max_round_solidity,
         min_elongation=cfg.min_elongation,
     )
+
+    if cfg.suppress_periodic_joints:
+        suppressed = suppress_periodic_grid_joints(working_mask)
+        if np.any(suppressed) and not np.array_equal(suppressed, working_mask):
+            working_mask = morphological_refine(
+                suppressed,
+                open_kernel_size=0,
+                close_kernel_size=0,
+                min_area=cfg.min_crack_area,
+                filter_round_blobs=cfg.filter_round_blobs,
+                max_round_solidity=cfg.max_round_solidity,
+                min_elongation=cfg.min_elongation,
+            )
 
     if cfg.enable_gap_bridging:
         working_mask = bridge_crack_gaps(

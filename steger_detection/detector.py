@@ -12,7 +12,13 @@ from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from image_processing.preprocessing import ColorSpace, resize_image, to_grayscale
+from image_processing.postprocessing import suppress_periodic_grid_joints
+from image_processing.preprocessing import (
+    ColorSpace,
+    compute_chromatic_stain_gate,
+    resize_image,
+    to_grayscale,
+)
 from steger_detection.minimal_path import fill_crack_width_to_edges, link_crack_paths
 from steger_detection.steger_ridge import StegerValleyMap, compute_steger_valley_response
 
@@ -27,6 +33,9 @@ class StegerConfig:
     integral_window: int = 61
     zero_cross_tol: float = 0.65
     shadow_sharpness_floor: float = 13.0
+    use_local_snr: bool = True
+    use_chromatic_stain_veto: bool = True
+    suppress_periodic_joints: bool = True
     min_saliency: float = 8.5
     mad_sigma: float = 3.5
     min_integral_contrast: float = 13.0
@@ -117,6 +126,11 @@ def detect_cracks_steger(
     cfg = config or StegerConfig()
     resized, _ = resize_image(image, max_dimension=cfg.max_dimension)
     gray = to_grayscale(resized, color_space=color_space)
+    chroma_gate = (
+        compute_chromatic_stain_gate(resized, color_space=color_space)
+        if cfg.use_chromatic_stain_veto
+        else None
+    )
 
     valley = compute_steger_valley_response(
         gray,
@@ -124,6 +138,8 @@ def detect_cracks_steger(
         integral_window=cfg.integral_window,
         zero_cross_tol=cfg.zero_cross_tol,
         shadow_sharpness_floor=cfg.shadow_sharpness_floor,
+        use_local_snr=cfg.use_local_snr,
+        chromatic_gate=chroma_gate,
     )
 
     # Adaptive MAD threshold + centerline hysteresis for wide/weathered crack continuity
@@ -168,6 +184,8 @@ def detect_cracks_steger(
         max_half_width=cfg.max_half_width,
         min_wall_rise=cfg.min_wall_rise,
     )
+    if cfg.suppress_periodic_joints and np.any(working_mask):
+        working_mask = suppress_periodic_grid_joints(working_mask)
 
     orig_h, orig_w = image.shape[:2]
     work_h, work_w = working_mask.shape[:2]

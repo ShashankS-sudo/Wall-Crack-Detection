@@ -14,8 +14,10 @@ from steger_detection.detector import StegerConfig, get_steger_preset
 from measurement.calibration import (
     PAPER_DEFAULT_MU_MM_PER_PX,
     CalibrationInfo,
+    PerspectiveCalibration,
     calibrate_from_ruler,
     calibrate_from_scale,
+    calibrate_perspective_quad,
     paper_default_calibration,
     uncalibrated,
 )
@@ -98,9 +100,91 @@ def generate_demo_image(sample_name: str) -> np.ndarray:
     return rgb
 
 
+def _render_calibration_controls(
+    image_shape: Optional[Tuple[int, int]] = None,
+) -> Tuple[CalibrationInfo, Optional[PerspectiveCalibration]]:
+    """Render calibration sidebar controls supporting ruler and 4-point homography."""
+    st.sidebar.header("3. Spatial Calibration")
+    cal_mode = st.sidebar.radio(
+        "Calibration Mode",
+        [
+            "Uncalibrated (Pixels)",
+            f"Paper Default ({PAPER_DEFAULT_MU_MM_PER_PX} mm/px)",
+            "Manual Scale (mm/px)",
+            "Manual 2-Point Ruler Calibration",
+            "4-Point Perspective Rectification",
+        ],
+        index=0,
+    )
+
+    if cal_mode == "Uncalibrated (Pixels)":
+        return uncalibrated(), None
+    if cal_mode.startswith("Paper Default"):
+        return paper_default_calibration(), None
+    if cal_mode == "Manual Scale (mm/px)":
+        mu_val = st.sidebar.number_input(
+            "Scale factor μ (mm per pixel)",
+            min_value=0.001,
+            max_value=100.0,
+            value=0.92,
+            step=0.01,
+            format="%.4f",
+        )
+        return calibrate_from_scale(mu_val), None
+    if cal_mode == "Manual 2-Point Ruler Calibration":
+        max_h, max_w = image_shape if image_shape else (480, 640)
+        c1, c2 = st.sidebar.columns(2)
+        x1 = c1.number_input("Ruler X1", 0, max_w - 1, min(40, max_w - 1))
+        y1 = c2.number_input("Ruler Y1", 0, max_h - 1, min(432, max_h - 1))
+        x2 = c1.number_input("Ruler X2", 0, max_w - 1, min(240, max_w - 1))
+        y2 = c2.number_input("Ruler Y2", 0, max_h - 1, min(432, max_h - 1))
+        real_mm = st.sidebar.number_input(
+            "Known Ruler Length (mm)", min_value=0.1, max_value=10000.0, value=100.0
+        )
+        try:
+            cal = calibrate_from_ruler((x1, y1), (x2, y2), real_mm)
+            st.sidebar.info(
+                f"Computed μ = {cal.scale:.4f} mm/px ({cal.ruler_distance_px:.1f} px)"
+            )
+            return cal, None
+        except ValueError as exc:
+            st.sidebar.error(str(exc))
+            return uncalibrated(), None
+
+    max_h, max_w = image_shape if image_shape else (480, 640)
+    st.sidebar.caption("Enter 4 corners of a known rectangular card/sheet on the surface:")
+    p_cols = st.sidebar.columns(2)
+    tl_x = p_cols[0].number_input("TL X", 0, max_w - 1, int(max_w * 0.2))
+    tl_y = p_cols[1].number_input("TL Y", 0, max_h - 1, int(max_h * 0.2))
+    tr_x = p_cols[0].number_input("TR X", 0, max_w - 1, int(max_w * 0.7))
+    tr_y = p_cols[1].number_input("TR Y", 0, max_h - 1, int(max_h * 0.2))
+    br_x = p_cols[0].number_input("BR X", 0, max_w - 1, int(max_w * 0.75))
+    br_y = p_cols[1].number_input("BR Y", 0, max_h - 1, int(max_h * 0.6))
+    bl_x = p_cols[0].number_input("BL X", 0, max_w - 1, int(max_w * 0.15))
+    bl_y = p_cols[1].number_input("BL Y", 0, max_h - 1, int(max_h * 0.6))
+    d_cols = st.sidebar.columns(2)
+    ref_w_mm = d_cols[0].number_input("Ref Width (mm)", 1.0, 10000.0, 210.0)
+    ref_h_mm = d_cols[1].number_input("Ref Height (mm)", 1.0, 10000.0, 297.0)
+    try:
+        pcal = calibrate_perspective_quad(
+            [(tl_x, tl_y), (tr_x, tr_y), (br_x, br_y), (bl_x, bl_y)],
+            real_width_mm=ref_w_mm,
+            real_height_mm=ref_h_mm,
+            image_shape=(max_h, max_w),
+        )
+        st.sidebar.info(
+            f"Rectified canvas {pcal.output_size[0]}×{pcal.output_size[1]} px "
+            f"(μ = {pcal.calibration_info.scale:.4f} mm/px)"
+        )
+        return pcal.calibration_info, pcal
+    except ValueError as exc:
+        st.sidebar.error(str(exc))
+        return uncalibrated(), None
+
+
 def render_sidebar(
     image_shape: Optional[Tuple[int, int]] = None,
-) -> Tuple[DetectorConfig, CalibrationInfo, SkeletonMethod, Dict[str, bool]]:
+) -> Tuple[DetectorConfig, CalibrationInfo, SkeletonMethod, Dict[str, object]]:
     """Render sidebar controls and return pipeline config, calibration, and view options."""
     st.sidebar.header("1. Surface & DIP Settings")
     preset_name = st.sidebar.selectbox(
@@ -127,6 +211,16 @@ def render_sidebar(
             "Illumination Normalization (Shadow Suppression)",
             value=cfg.preprocessing.normalize_illumination,
         )
+        if cfg.preprocessing.normalize_illumination:
+            cfg.preprocessing.illumination_method = st.selectbox(
+                "Illumination Method",
+                ["morphological", "retinex"],
+                index=0,
+            )  # type: ignore[assignment]
+        cfg.preprocessing.clamp_specular = st.checkbox(
+            "Clamp Specular Glare (Wet/Glossy Surfaces)",
+            value=cfg.preprocessing.clamp_specular,
+        )
         cfg.preprocessing.denoise_method = st.selectbox(
             "Noise Reduction",
             ["bilateral", "gaussian", "median", "none"],
@@ -141,6 +235,15 @@ def render_sidebar(
         cfg.use_frangi = st.checkbox(
             "Multiscale Hessian / Frangi Filter", value=cfg.use_frangi
         )
+        cfg.use_phase_congruency = st.checkbox(
+            "Log-Gabor Phase Congruency Fusion", value=cfg.use_phase_congruency
+        )
+        cfg.use_local_snr = st.checkbox(
+            "Local Texture SNR Normalization", value=cfg.use_local_snr
+        )
+        cfg.use_chromatic_stain_veto = st.checkbox(
+            "Chromatic Stain / Rust Veto (CIELAB)", value=cfg.use_chromatic_stain_veto
+        )
         cfg.use_directional_anisotropy = st.checkbox(
             "Directional Anisotropy Filter",
             value=cfg.use_directional_anisotropy,
@@ -148,6 +251,10 @@ def render_sidebar(
         cfg.use_bilateral_symmetry = st.checkbox(
             "Dual-Sided Valley Symmetry (Step-Edge Rejection)",
             value=cfg.use_bilateral_symmetry,
+        )
+        cfg.suppress_periodic_joints = st.checkbox(
+            "Suppress Periodic Masonry / Tile Joints",
+            value=cfg.suppress_periodic_joints,
         )
         cfg.suppress_soft_shadows = st.checkbox(
             "Reject Cast / Relief Shadows (Sharpness Gate)",
@@ -197,59 +304,16 @@ def render_sidebar(
         "refined" if skel_choice.startswith("Refined") else "lantuejoul"
     )
 
-    st.sidebar.header("3. Spatial Calibration")
-    cal_mode = st.sidebar.radio(
-        "Calibration Mode",
-        [
-            "Uncalibrated (Pixels)",
-            f"Paper Default ({PAPER_DEFAULT_MU_MM_PER_PX} mm/px)",
-            "Manual Scale (mm/px)",
-            "Manual 2-Point Ruler Calibration",
-        ],
-        index=0,
-    )
-
-    if cal_mode == "Uncalibrated (Pixels)":
-        calibration = uncalibrated()
-    elif cal_mode.startswith("Paper Default"):
-        calibration = paper_default_calibration()
-    elif cal_mode == "Manual Scale (mm/px)":
-        mu_val = st.sidebar.number_input(
-            "Scale factor μ (mm per pixel)",
-            min_value=0.001,
-            max_value=100.0,
-            value=0.92,
-            step=0.01,
-            format="%.4f",
-        )
-        calibration = calibrate_from_scale(mu_val)
-    else:
-        max_h, max_w = image_shape if image_shape else (480, 640)
-        c1, c2 = st.sidebar.columns(2)
-        x1 = c1.number_input("Ruler X1", 0, max_w - 1, min(40, max_w - 1))
-        y1 = c2.number_input("Ruler Y1", 0, max_h - 1, min(432, max_h - 1))
-        x2 = c1.number_input("Ruler X2", 0, max_w - 1, min(240, max_w - 1))
-        y2 = c2.number_input("Ruler Y2", 0, max_h - 1, min(432, max_h - 1))
-        real_mm = st.sidebar.number_input(
-            "Known Ruler Length (mm)", min_value=0.1, max_value=10000.0, value=100.0
-        )
-        try:
-            calibration = calibrate_from_ruler((x1, y1), (x2, y2), real_mm)
-            st.sidebar.info(
-                f"Computed μ = {calibration.scale:.4f} mm/px "
-                f"({calibration.ruler_distance_px:.1f} px)"
-            )
-        except ValueError as exc:
-            st.sidebar.error(str(exc))
-            calibration = uncalibrated()
+    calibration, perspective_cal = _render_calibration_controls(image_shape)
 
     st.sidebar.header("4. Overlay Display")
-    view_opts = {
+    view_opts: Dict[str, object] = {
         "show_skeleton": st.sidebar.checkbox("Show Skeleton", value=True),
         "show_width_lines": st.sidebar.checkbox(
             "Show Eq. (19) Width Lines", value=True
         ),
         "show_bboxes": st.sidebar.checkbox("Show Eq. (22) Bounding Boxes", value=True),
+        "perspective_cal": perspective_cal,
     }
 
     return cfg, calibration, skeleton_method, view_opts
@@ -257,7 +321,7 @@ def render_sidebar(
 
 def render_pipeline_sidebar(
     image_shape: Optional[Tuple[int, int]] = None,
-) -> Tuple[str, object, CalibrationInfo, SkeletonMethod, Dict[str, bool]]:
+) -> Tuple[str, object, CalibrationInfo, SkeletonMethod, Dict[str, object]]:
     """Render sidebar with detector-method switcher (Black-Hat vs Steger)."""
     st.sidebar.header("0. Detection Technique")
     method_label = st.sidebar.radio(
@@ -336,6 +400,16 @@ def render_pipeline_sidebar(
             float(scfg.max_half_width),
             1.0,
         )
+        scfg.use_local_snr = st.checkbox(
+            "Local Texture SNR Normalization", value=scfg.use_local_snr
+        )
+        scfg.use_chromatic_stain_veto = st.checkbox(
+            "Chromatic Stain / Rust Veto (CIELAB)", value=scfg.use_chromatic_stain_veto
+        )
+        scfg.suppress_periodic_joints = st.checkbox(
+            "Suppress Periodic Masonry / Tile Joints",
+            value=scfg.suppress_periodic_joints,
+        )
 
     st.sidebar.header("2. Skeleton & Measurement")
     skel_choice = st.sidebar.radio(
@@ -347,59 +421,16 @@ def render_pipeline_sidebar(
         "refined" if skel_choice.startswith("Refined") else "lantuejoul"
     )
 
-    st.sidebar.header("3. Spatial Calibration")
-    cal_mode = st.sidebar.radio(
-        "Calibration Mode",
-        [
-            "Uncalibrated (Pixels)",
-            f"Paper Default ({PAPER_DEFAULT_MU_MM_PER_PX} mm/px)",
-            "Manual Scale (mm/px)",
-            "Manual 2-Point Ruler Calibration",
-        ],
-        index=0,
-    )
-
-    if cal_mode == "Uncalibrated (Pixels)":
-        calibration = uncalibrated()
-    elif cal_mode.startswith("Paper Default"):
-        calibration = paper_default_calibration()
-    elif cal_mode == "Manual Scale (mm/px)":
-        mu_val = st.sidebar.number_input(
-            "Scale factor μ (mm per pixel)",
-            min_value=0.001,
-            max_value=100.0,
-            value=0.92,
-            step=0.01,
-            format="%.4f",
-        )
-        calibration = calibrate_from_scale(mu_val)
-    else:
-        max_h, max_w = image_shape if image_shape else (480, 640)
-        c1, c2 = st.sidebar.columns(2)
-        x1 = c1.number_input("Ruler X1", 0, max_w - 1, min(40, max_w - 1))
-        y1 = c2.number_input("Ruler Y1", 0, max_h - 1, min(432, max_h - 1))
-        x2 = c1.number_input("Ruler X2", 0, max_w - 1, min(240, max_w - 1))
-        y2 = c2.number_input("Ruler Y2", 0, max_h - 1, min(432, max_h - 1))
-        real_mm = st.sidebar.number_input(
-            "Known Ruler Length (mm)", min_value=0.1, max_value=10000.0, value=100.0
-        )
-        try:
-            calibration = calibrate_from_ruler((x1, y1), (x2, y2), real_mm)
-            st.sidebar.info(
-                f"Computed μ = {calibration.scale:.4f} mm/px "
-                f"({calibration.ruler_distance_px:.1f} px)"
-            )
-        except ValueError as exc:
-            st.sidebar.error(str(exc))
-            calibration = uncalibrated()
+    calibration, perspective_cal = _render_calibration_controls(image_shape)
 
     st.sidebar.header("4. Overlay Display")
-    view_opts = {
+    view_opts: Dict[str, object] = {
         "show_skeleton": st.sidebar.checkbox("Show Skeleton", value=True),
         "show_width_lines": st.sidebar.checkbox(
             "Show Eq. (19) Width Lines", value=True
         ),
         "show_bboxes": st.sidebar.checkbox("Show Eq. (22) Bounding Boxes", value=True),
+        "perspective_cal": perspective_cal,
     }
 
     return "steger", scfg, calibration, skeleton_method, view_opts

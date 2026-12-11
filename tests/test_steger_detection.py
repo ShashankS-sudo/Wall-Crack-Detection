@@ -96,3 +96,16 @@ def test_steger_detects_wide_spalled_crack_and_rejects_dark_slab_edge():
     )
     assert crack_band > 4000
     assert step_edge_outside == 0
+
+
+def test_steger_links_t_junction_branch():
+    img = np.full((260, 320, 3), 185, dtype=np.uint8)
+    # Main horizontal crack
+    cv2.line(img, (25, 140), (295, 140), (35, 35, 35), thickness=4, lineType=cv2.LINE_AA)
+    # Vertical branch stopping 12 px short of main trunk with faint precursor bridge
+    cv2.line(img, (160, 30), (160, 128), (35, 35, 35), thickness=4, lineType=cv2.LINE_AA)
+    cv2.line(img, (160, 128), (160, 140), (155, 155, 155), thickness=2, lineType=cv2.LINE_AA)
+
+    res = detect_cracks_steger(img, get_steger_preset("Concrete"), color_space="RGB")
+    num_labels, _ = cv2.connectedComponents(res.mask, connectivity=8)
+    assert num_labels == 2  # Linked into 1 connected network crack

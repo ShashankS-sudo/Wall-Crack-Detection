@@ -28,6 +28,7 @@ def build_regions_dataframe(summary: CrackMeasurementSummary) -> pd.DataFrame:
                 "skeleton_pixels_l": r.skeleton_pixels_l,
                 "skeleton_iterations_K": r.skeleton_iterations_K,
                 f"length_{unit}": round(r.length_calibrated, 3),
+                f"euclidean_length_{unit}": round(r.euclidean_length_calibrated, 3),
                 f"min_width_{unit}": round(r.min_width_calibrated, 3),
                 f"max_width_{unit}": round(r.max_width_calibrated, 3),
                 f"avg_width_{unit}": round(r.avg_width_calibrated, 3),
@@ -52,6 +53,7 @@ def build_regions_dataframe(summary: CrackMeasurementSummary) -> pd.DataFrame:
                 "skeleton_pixels_l",
                 "skeleton_iterations_K",
                 f"length_{unit}",
+                f"euclidean_length_{unit}",
                 f"min_width_{unit}",
                 f"max_width_{unit}",
                 f"avg_width_{unit}",
@@ -92,6 +94,9 @@ def build_summary_dataframe(
                 "total_skeleton_pixels_l": summary.total_skeleton_pixels_l,
                 "skeleton_iterations_K": summary.skeleton_iterations_K,
                 f"total_length_{unit}": round(summary.total_length_calibrated, 3),
+                f"total_euclidean_length_{unit}": round(
+                    summary.total_euclidean_length_calibrated, 3
+                ),
                 f"min_width_{unit}": round(summary.min_width_calibrated, 3),
                 f"max_width_{unit}": round(summary.max_width_calibrated, 3),
                 f"avg_width_{unit}": round(summary.avg_width_calibrated, 3),

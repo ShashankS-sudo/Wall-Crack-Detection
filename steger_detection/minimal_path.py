@@ -71,17 +71,25 @@ def _bounded_dijkstra_link(
         math.hypot(float(goal_xy[0] - start_xy[0]), float(goal_xy[1] - start_xy[1])),
     )
     max_total_cost = max_mean_cost * euclid
-    # Fast lower-bound rejection: even the minimum pixel cost cannot meet budget
-    if float(np.min(roi)) * euclid > max_total_cost:
+    # Fast lower-bound & straight-line check: skip hopeless Dijkstra searches
+    roi_min = float(np.min(roi))
+    if roi_min * euclid > max_total_cost:
+        return [], float("inf")
+    n_line = max(3, int(round(euclid)))
+    lx = np.clip(np.round(np.linspace(start_xy[0], goal_xy[0], n_line)).astype(int), 0, w - 1)
+    ly = np.clip(np.round(np.linspace(start_xy[1], goal_xy[1], n_line)).astype(int), 0, h - 1)
+    if float(np.mean(cost_grid[ly, lx])) > max_mean_cost * 1.35:
         return [], float("inf")
 
     sx, sy = start_xy[0] - x0, start_xy[1] - y0
     gx, gy = goal_xy[0] - x0, goal_xy[1] - y0
 
-    dist = np.full((rh, rw), np.inf, dtype=np.float32)
+    dist = np.full((rh, rw), np.inf, dtype=np.float64)
     dist[sy, sx] = 0.0
     parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
-    pq: List[Tuple[float, int, int]] = [(0.0, sx, sy)]
+    # A* priority queue (f_score, g_score, x, y) using admissible lower bound roi_min
+    h0 = roi_min * math.hypot(float(gx - sx), float(gy - sy))
+    pq: List[Tuple[float, float, int, int]] = [(h0, 0.0, sx, sy)]
 
     neighbors = (
         (-1, 0, 1.0),
@@ -96,8 +104,8 @@ def _bounded_dijkstra_link(
 
     found = False
     while pq:
-        cur_d, cx, cy = heapq.heappop(pq)
-        if cur_d > max_total_cost:
+        f_cur, cur_d, cx, cy = heapq.heappop(pq)
+        if f_cur > max_total_cost:
             break
         if cur_d > float(dist[cy, cx]):
             continue
@@ -110,9 +118,11 @@ def _bounded_dijkstra_link(
             if 0 <= nx < rw and 0 <= ny < rh:
                 nd = cur_d + step_len * float(roi[ny, nx])
                 if nd <= max_total_cost and nd < float(dist[ny, nx]):
-                    dist[ny, nx] = nd
-                    parent[(nx, ny)] = (cx, cy)
-                    heapq.heappush(pq, (nd, nx, ny))
+                    rem = roi_min * math.hypot(float(gx - nx), float(gy - ny))
+                    if nd + rem <= max_total_cost:
+                        dist[ny, nx] = nd
+                        parent[(nx, ny)] = (cx, cy)
+                        heapq.heappush(pq, (nd + rem, nd, nx, ny))
 
     if not found:
         return [], float("inf")
@@ -169,6 +179,10 @@ def link_crack_paths(
         norm_sal = np.clip(valley.saliency_map / sal_scale, 0.0, 1.5)
         norm_con = np.clip(valley.integral_contrast / 45.0, 0.0, 1.5)
         cost_grid = (1.0 / (0.04 + norm_sal + 0.40 * norm_con)).astype(np.float32)
+        # Confirmed skeleton collar (3 px) allows T-junction paths to enter a trunk
+        # cleanly even where bilateral wall symmetry dips right at the intersection.
+        skel_collar = cv2.dilate(skel_01, np.ones((7, 7), dtype=np.uint8)) > 0
+        cost_grid[skel_collar] = np.minimum(cost_grid[skel_collar], 1.2)
 
         n_counts = _count_8_neighbors(skel_01)
         ep_mask = (skel_01 > 0) & (n_counts == 1)
@@ -199,13 +213,23 @@ def link_crack_paths(
             endpoints.append((cid, px, py, ux, uy))
 
         candidate_pairs: List[Tuple[float, int, int]] = []
-        for i in range(len(endpoints)):
+        ep_order = sorted(range(len(endpoints)), key=lambda idx: endpoints[idx][1])
+        ep_xs = [endpoints[idx][1] for idx in ep_order]
+        n_ep = len(ep_order)
+        for pos_i in range(n_ep):
+            i = ep_order[pos_i]
             c1, x1, y1, u1x, u1y = endpoints[i]
-            for j in range(i + 1, len(endpoints)):
+            for pos_j in range(pos_i + 1, n_ep):
+                if ep_xs[pos_j] - x1 > max_link_gap:
+                    break
+                j = ep_order[pos_j]
                 c2, x2, y2, u2x, u2y = endpoints[j]
                 if c1 == c2:
                     continue
-                dx, dy = float(x2 - x1), float(y2 - y1)
+                dy = float(y2 - y1)
+                if abs(dy) > float(max_link_gap):
+                    continue
+                dx = float(x2 - x1)
                 dist = math.hypot(dx, dy)
                 if dist < 2.0 or dist > float(max_link_gap):
                     continue
@@ -217,12 +241,17 @@ def link_crack_paths(
 
         candidate_pairs.sort(key=lambda item: item[0])
         used_ep: set[int] = set()
+        search_budget = 80
+        searches = 0
 
         for dist, i, j in candidate_pairs:
+            if searches >= search_budget:
+                break
             if i in used_ep or j in used_ep:
                 continue
             _, x1, y1, _, _ = endpoints[i]
             _, x2, y2, _, _ = endpoints[j]
+            searches += 1
             path, mean_cost = _bounded_dijkstra_link(
                 cost_grid, (x1, y1), (x2, y2), max_mean_cost=max_mean_path_cost
             )
@@ -235,6 +264,65 @@ def link_crack_paths(
                     skel_01[py, px] = 1
                 used_ep.add(i)
                 used_ep.add(j)
+
+        # Second pass: T-junction linking via O(1) local ROI lookup, prioritized by shortest gap
+        sh, sw = skel_01.shape
+        t_align_min = max(0.45, min_cosine_alignment)
+        t_candidates: List[Tuple[float, int, int, int, int, int]] = []
+        for idx_ep, (c1, x1, y1, u1x, u1y) in enumerate(endpoints):
+            if idx_ep in used_ep:
+                continue
+            rx0 = max(0, x1 - max_link_gap)
+            rx1 = min(sw, x1 + max_link_gap + 1)
+            ry0 = max(0, y1 - max_link_gap)
+            ry1 = min(sh, y1 + max_link_gap + 1)
+            roi_lbl = labels[ry0:ry1, rx0:rx1]
+            cy_rel, cx_rel = np.where((roi_lbl > 0) & (roi_lbl != c1))
+            if cx_rel.size == 0:
+                continue
+
+            cand_x = cx_rel.astype(np.float32) + float(rx0)
+            cand_y = cy_rel.astype(np.float32) + float(ry0)
+            dx = cand_x - float(x1)
+            dy = cand_y - float(y1)
+            dists = np.hypot(dx, dy)
+            in_range = (dists >= 2.0) & (dists <= float(max_link_gap))
+            if not np.any(in_range):
+                continue
+            valid_dists = dists[in_range]
+            vx = dx[in_range] / valid_dists
+            vy = dy[in_range] / valid_dists
+            aligned = (u1x * vx + u1y * vy) >= t_align_min
+            if not np.any(aligned):
+                continue
+
+            cand_dists = valid_dists[aligned]
+            cand_xs = cand_x[in_range][aligned].astype(int)
+            cand_ys = cand_y[in_range][aligned].astype(int)
+            min_k = int(np.argmin(cand_dists))
+            d_val = float(cand_dists[min_k])
+            tx, ty = int(cand_xs[min_k]), int(cand_ys[min_k])
+            t_candidates.append((d_val, idx_ep, x1, y1, tx, ty))
+
+        t_candidates.sort(key=lambda item: item[0])
+        t_searches = 0
+        for d_val, idx_ep, x1, y1, tx, ty in t_candidates:
+            if t_searches >= search_budget:
+                break
+            if idx_ep in used_ep:
+                continue
+            t_searches += 1
+            path, mean_cost = _bounded_dijkstra_link(
+                cost_grid, (x1, y1), (tx, ty), max_mean_cost=max_mean_path_cost
+            )
+            if (
+                path
+                and mean_cost <= max_mean_path_cost
+                and len(path) <= max(6, int(round(1.65 * d_val)))
+            ):
+                for px, py in path:
+                    skel_01[py, px] = 1
+                used_ep.add(idx_ep)
 
     # Re-skeletonize inside bounding box and prune short isolated clutter via LUT
     cys, cxs = np.where(skel_01 > 0)
@@ -306,9 +394,26 @@ def fill_crack_width_to_edges(
     pos_peak_val = pos_vals[np.arange(n_pts), pos_peak_idx]
     neg_peak_val = neg_vals[np.arange(n_pts), neg_peak_idx]
 
-    # Locate rising wall transition between crack center and local outer wall peak
+    # Locate rising wall transition between crack center and local outer wall peak,
+    # using sustained rise + directional gradient confirmation so interior aggregate
+    # specks inside wide cracks do not truncate the ray early.
     pos_thresh = center_vals + 0.38 * np.maximum(0.0, pos_peak_val - center_vals)
     neg_thresh = center_vals + 0.38 * np.maximum(0.0, neg_peak_val - center_vals)
+    pos_sustain = center_vals + 0.24 * np.maximum(0.0, pos_peak_val - center_vals)
+    neg_sustain = center_vals + 0.24 * np.maximum(0.0, neg_peak_val - center_vals)
+
+    def _find_sustained_wall(
+        ray_vals: np.ndarray, peak_idx: int, thresh: float, sustain: float
+    ) -> float:
+        seg = ray_vals[: peak_idx + 1]
+        hits = np.where(seg >= thresh)[0]
+        if hits.size == 0:
+            return 1.0
+        for h_idx in hits:
+            tail = seg[h_idx : min(len(seg), h_idx + 3)]
+            if np.all(tail >= sustain) or h_idx >= peak_idx - 1:
+                return float(dists[h_idx])
+        return float(dists[hits[-1]])
 
     filled = np.zeros((h, w), dtype=np.uint8)
     for i in range(n_pts):
@@ -316,18 +421,16 @@ def fill_crack_width_to_edges(
         n_rise = float(neg_peak_val[i] - center_vals[i])
 
         if p_rise >= min_wall_rise:
-            p_hits = np.where(
-                (pos_vals[i, : pos_peak_idx[i] + 1] >= pos_thresh[i])
-            )[0]
-            s_pos = float(dists[p_hits[0]]) if p_hits.size > 0 else 1.0
+            s_pos = _find_sustained_wall(
+                pos_vals[i], int(pos_peak_idx[i]), float(pos_thresh[i]), float(pos_sustain[i])
+            )
         else:
             s_pos = 1.0
 
         if n_rise >= min_wall_rise:
-            n_hits = np.where(
-                (neg_vals[i, : neg_peak_idx[i] + 1] >= neg_thresh[i])
-            )[0]
-            s_neg = float(dists[n_hits[0]]) if n_hits.size > 0 else 1.0
+            s_neg = _find_sustained_wall(
+                neg_vals[i], int(neg_peak_idx[i]), float(neg_thresh[i]), float(neg_sustain[i])
+            )
         else:
             s_neg = 1.0
 

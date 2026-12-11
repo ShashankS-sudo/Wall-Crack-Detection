@@ -12,6 +12,8 @@ from measurement.calibration import (
     PAPER_DEFAULT_MU_MM_PER_PX,
     calibrate_from_ruler,
     calibrate_from_scale,
+    calibrate_perspective_quad,
+    rectify_image_perspective,
 )
 from measurement.crack_measurement import measure_cracks
 
@@ -100,3 +102,44 @@ def test_ruler_calibration_computation():
 
     with pytest.raises(ValueError):
         calibrate_from_ruler((10, 10), (10, 10), real_distance_mm=50.0)
+
+
+def test_diagonal_euclidean_length_corrects_pixel_count_bias():
+    mask = np.zeros((220, 220), dtype=np.uint8)
+    box = cv2.boxPoints(((110.0, 110.0), (140.0, 7.0), 45.0))
+    cv2.fillPoly(mask, [np.int32(np.round(box))], 255)
+
+    summary = measure_cracks(mask, calibration=None)
+    assert summary.crack_count == 1
+    # Euclidean arc length (~138-142 px) should substantially exceed raw pixel count (~100 px)
+    assert summary.total_euclidean_length_px > summary.total_skeleton_pixels_l * 1.25
+    assert 130.0 <= summary.total_euclidean_length_px <= 150.0
+
+
+def test_spur_pruning_prevents_false_network_classification():
+    mask = np.zeros((100, 140), dtype=np.uint8)
+    mask[48:53, 15:125] = 255
+    mask[46:48, 65:67] = 255  # Tiny 2-px bump causing a short skeleton spur
+
+    summary = measure_cracks(mask, calibration=None, spur_prune_px=4)
+    assert summary.crack_count == 1
+    assert summary.regions[0].crack_type == "linear"
+    assert summary.regions[0].junction_count == 0
+
+
+def test_perspective_quad_calibration_rectifies_oblique_square():
+    # Create an oblique trapezoidal view of a 100x100 mm square
+    src_img = np.zeros((300, 400, 3), dtype=np.uint8)
+    quad = np.array([[120, 60], [280, 60], [330, 220], [70, 220]], dtype=np.int32)
+    cv2.polylines(src_img, [quad], True, (255, 255, 255), thickness=2)
+
+    pcal = calibrate_perspective_quad(
+        [(120, 60), (280, 60), (330, 220), (70, 220)],
+        real_width_mm=100.0,
+        real_height_mm=100.0,
+        image_shape=src_img.shape[:2],
+    )
+    warped = rectify_image_perspective(src_img, pcal)
+    assert warped.shape[:2] == (pcal.output_size[1], pcal.output_size[0])
+    assert pcal.calibration_info.is_calibrated
+    assert pcal.calibration_info.mode == "perspective_quad"

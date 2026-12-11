@@ -14,8 +14,14 @@ from image_processing.postprocessing import (
     extract_skeleton,
     morphological_refine,
     morphological_skeleton_lantuejoul,
+    prune_skeleton_spurs,
+    suppress_periodic_grid_joints,
 )
-from image_processing.preprocessing import PreprocessingConfig, preprocess_image
+from image_processing.preprocessing import (
+    PreprocessingConfig,
+    compute_chromatic_stain_gate,
+    preprocess_image,
+)
 
 
 def test_preprocessing_outputs_expected_shapes():
@@ -133,3 +139,73 @@ def test_bridge_crack_gaps_connects_collinear_but_not_parallel():
     # 2 foreground components (top merged into 1, bottom stays 1) + background = 3
     assert num_labels == 3
     assert np.count_nonzero(bridged[48:53, 96:105]) > 0
+
+
+def test_bridge_crack_gaps_connects_t_junction():
+    mask = np.zeros((200, 220), dtype=np.uint8)
+    # Main horizontal trunk
+    cv2.line(mask, (20, 100), (200, 100), 255, thickness=3)
+    # Vertical branch stopping 10 px short of the horizontal trunk (T-junction)
+    cv2.line(mask, (110, 20), (110, 90), 255, thickness=3)
+
+    bridged = bridge_crack_gaps(mask, max_gap=18)
+    num_labels, _ = cv2.connectedComponents(bridged, connectivity=8)
+    assert num_labels == 2  # Merged into a single connected crack network
+
+
+def test_chromatic_stain_veto_suppresses_rust_streak_vs_neutral_crack():
+    rng = np.random.default_rng(13)
+    h, w = 260, 360
+    wall = rng.normal(185, 4, (h, w, 3)).clip(0, 255).astype(np.uint8)
+    # Orange-rust stain streak (high chroma excursion, dark luma)
+    cv2.line(wall, (30, 65), (320, 65), (185, 115, 55), thickness=5, lineType=cv2.LINE_AA)
+    # Genuine neutral dark crack
+    cv2.line(wall, (30, 190), (320, 190), (40, 40, 40), thickness=4, lineType=cv2.LINE_AA)
+
+    gate = compute_chromatic_stain_gate(wall, color_space="RGB")
+    assert float(np.mean(gate[63:68, 60:280])) < 0.65
+    assert float(np.mean(gate[188:193, 60:280])) > 0.95
+
+    mask = predict(wall, config=get_surface_preset("Concrete"), color_space="RGB")
+    assert np.count_nonzero(mask[55:75, :]) == 0
+    assert np.count_nonzero(mask[180:200, :]) > 700
+
+
+def test_periodic_mortar_grid_suppression_keeps_diagonal_crack():
+    mask = np.zeros((240, 320), dtype=np.uint8)
+    # 4 evenly-spaced horizontal mortar joints
+    for y in (40, 90, 140, 190):
+        cv2.line(mask, (0, y), (319, y), 255, thickness=3)
+    # Diagonal structural crack crossing the mortar joints
+    cv2.line(mask, (30, 20), (280, 220), 255, thickness=4)
+
+    cleaned = suppress_periodic_grid_joints(mask)
+    # Periodic horizontal mortar rows removed outside the diagonal crack
+    assert np.count_nonzero(cleaned[38:43, 220:300]) == 0
+    assert np.count_nonzero(cleaned[138:143, 10:80]) == 0
+    # Diagonal crack remains intact between mortar lines
+    assert np.count_nonzero(cleaned[60:80, :]) > 40
+
+
+def test_retinex_preprocessing_preserves_crack_under_harsh_shadow():
+    rng = np.random.default_rng(5)
+    h, w = 240, 320
+    xx = np.linspace(0.35, 1.0, w, dtype=np.float32)[None, :]
+    img = np.clip(rng.normal(200, 4, (h, w)) * xx, 0, 255).astype(np.uint8)
+    rgb = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    cv2.line(rgb, (20, 120), (300, 120), (25, 25, 25), thickness=4, lineType=cv2.LINE_AA)
+
+    cfg = PreprocessingConfig(normalize_illumination=True, illumination_method="retinex")
+    res = preprocess_image(rgb, config=cfg, color_space="RGB")
+    assert res.illumination_corrected.shape == (h, w)
+    # Left dark side & right bright side background levels should be balanced
+    assert abs(float(np.median(res.illumination_corrected[:, :60])) - float(np.median(res.illumination_corrected[:, 250:]))) < 25.0
+
+
+def test_prune_skeleton_spurs_removes_short_twigs():
+    skel = np.zeros((60, 120), dtype=np.uint8)
+    skel[30, 10:110] = 255
+    skel[28:30, 55] = 255  # 2-pixel spur attached to main line
+    pruned = prune_skeleton_spurs(skel, max_spur_length=4)
+    assert np.count_nonzero(pruned[28:30, 55]) == 0
+    assert np.count_nonzero(pruned[30, 10:110]) == 100

@@ -27,6 +27,8 @@ class StegerValleyMap:
     normal_y: np.ndarray  # Float32 unit normal y-component (across crack)
     best_sigma: np.ndarray  # Float32 winning Gaussian scale sigma at each pixel
     wall_drop_map: np.ndarray  # Float32 min opposing wall contrast min(I_+ - I, I_- - I)
+    local_std: Optional[np.ndarray] = None  # Float32 integral local standard deviation
+    local_snr: Optional[np.ndarray] = None  # Float32 local_darkness / max(local_std, 6)
 
 
 def compute_integral_local_contrast(
@@ -127,14 +129,17 @@ def compute_steger_valley_response(
     integral_window: int = 61,
     zero_cross_tol: float = 0.65,
     shadow_sharpness_floor: float = 13.0,
+    use_local_snr: bool = True,
+    chromatic_gate: Optional[np.ndarray] = None,
 ) -> StegerValleyMap:
     """Extract multi-scale Steger dark-valley saliency, sub-pixel centers, and normals."""
     if gray.ndim != 2:
         raise ValueError(f"Expected 2D grayscale image, got shape {gray.shape}")
 
-    local_darkness, _, _ = compute_integral_local_contrast(
+    local_darkness, _, local_std = compute_integral_local_contrast(
         gray, window_size=integral_window
     )
+    local_snr = (local_darkness / np.maximum(local_std, 6.0)).astype(np.float32)
     gray_f = gray.astype(np.float32)
     h, w = gray_f.shape
 
@@ -233,14 +238,27 @@ def compute_steger_valley_response(
     sym_gate = np.clip((wall_drop_map - 5.0) / 14.0, 0.0, 1.0) * np.clip(
         (wall_sym - 0.20) / 0.28, 0.0, 1.0
     )
-    gated_saliency = (best_saliency * sym_gate * sharp_gate).astype(np.float32)
+    snr_gate = (
+        np.clip((local_snr - 0.45) / 0.90, 0.25, 1.0)
+        if use_local_snr
+        else np.ones((h, w), dtype=np.float32)
+    )
+    chroma_gate = (
+        chromatic_gate.astype(np.float32)
+        if chromatic_gate is not None
+        else np.ones((h, w), dtype=np.float32)
+    )
+    combined_gate = sym_gate * sharp_gate * snr_gate * chroma_gate
+    gated_saliency = (best_saliency * combined_gate).astype(np.float32)
 
     return StegerValleyMap(
-        integral_contrast=(local_darkness * sym_gate).astype(np.float32),
+        integral_contrast=(local_darkness * sym_gate * chroma_gate).astype(np.float32),
         saliency_map=gated_saliency,
         centerline_seeds=centerline_union & (sym_gate > 0.15) & (sharp_gate > 0.15),
         normal_x=best_nx.astype(np.float32),
         normal_y=best_ny.astype(np.float32),
         best_sigma=best_sigma.astype(np.float32),
         wall_drop_map=wall_drop_map.astype(np.float32),
+        local_std=local_std.astype(np.float32),
+        local_snr=local_snr,
     )

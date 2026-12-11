@@ -14,6 +14,7 @@ from app.report_generator import (
 from app.results import create_highlighted_overlay, render_metrics_and_formulas
 from app.ui import DEMO_SAMPLE_NAMES, generate_demo_image, render_pipeline_sidebar
 from image_processing.crack_detector import detect_cracks_detailed
+from measurement.calibration import rectify_image_perspective
 from measurement.crack_measurement import measure_cracks
 from steger_detection.detector import detect_cracks_steger
 
@@ -63,13 +64,22 @@ detector_method, cfg, calibration, skeleton_method, view_opts = render_pipeline_
     image_shape=image_rgb.shape[:2]
 )
 
+working_image_rgb = image_rgb
+perspective_cal = view_opts.get("perspective_cal")
+if perspective_cal is not None:
+    working_image_rgb = rectify_image_perspective(image_rgb, perspective_cal, is_mask=False)
+    st.info(
+        f"Applied 4-point perspective rectification → {working_image_rgb.shape[1]}×"
+        f"{working_image_rgb.shape[0]} px (uniform μ = {calibration.scale:.4f} mm/px)."
+    )
+
 with st.spinner("Running traditional DIP preprocessing, detection, and measurements..."):
     try:
         if detector_method == "steger":
-            steger_res = detect_cracks_steger(image_rgb, config=cfg, color_space="RGB")
+            steger_res = detect_cracks_steger(working_image_rgb, config=cfg, color_space="RGB")
             mask = steger_res.mask
         else:
-            detection = detect_cracks_detailed(image_rgb, config=cfg, color_space="RGB")
+            detection = detect_cracks_detailed(working_image_rgb, config=cfg, color_space="RGB")
             mask = detection.mask
 
         summary = measure_cracks(
@@ -78,12 +88,12 @@ with st.spinner("Running traditional DIP preprocessing, detection, and measureme
             skeleton_method=skeleton_method,
         )
         overlay_rgb = create_highlighted_overlay(
-            image_rgb,
+            working_image_rgb,
             mask,
             summary=summary,
-            show_skeleton=view_opts["show_skeleton"],
-            show_width_lines=view_opts["show_width_lines"],
-            show_bboxes=view_opts["show_bboxes"],
+            show_skeleton=bool(view_opts["show_skeleton"]),
+            show_width_lines=bool(view_opts["show_width_lines"]),
+            show_bboxes=bool(view_opts["show_bboxes"]),
         )
     except Exception as exc:
         st.error(f"Processing failed: {exc}")
@@ -104,8 +114,8 @@ tab_main, tab_steps, tab_table = st.tabs(
 with tab_main:
     col1, col2, col3 = st.columns(3)
     with col1:
-        st.markdown("**Original Image**")
-        st.image(image_rgb, width="stretch")
+        st.markdown("**Working Image**" if perspective_cal is None else "**Rectified Image**")
+        st.image(working_image_rgb, width="stretch")
     with col2:
         st.markdown("**Binary Segmentation Mask (0 / 255)**")
         st.image(mask, clamp=True, width="stretch")

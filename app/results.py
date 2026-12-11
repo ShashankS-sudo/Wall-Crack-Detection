@@ -102,7 +102,12 @@ def render_metrics_and_formulas(summary: CrackMeasurementSummary) -> None:
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Detected Cracks", f"{summary.crack_count}")
-    c2.metric("Total Length (L)", f"{summary.total_length_calibrated:.2f} {unit}")
+    c2.metric(
+        "Total Length (L = μ·l)",
+        f"{summary.total_length_calibrated:.2f} {unit}",
+        delta=f"Arc: {summary.total_euclidean_length_calibrated:.2f} {unit}",
+        delta_color="off",
+    )
     c3.metric("Average Width (d_avg)", f"{summary.avg_width_calibrated:.2f} {unit}")
     c4.metric("Max Width (d_max)", f"{summary.max_width_calibrated:.2f} {unit}")
 

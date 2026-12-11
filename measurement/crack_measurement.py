@@ -25,7 +25,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from image_processing.postprocessing import SkeletonMethod, extract_skeleton
+from image_processing.postprocessing import (
+    SkeletonMethod,
+    extract_skeleton,
+    prune_skeleton_spurs,
+)
 from measurement.calibration import CalibrationInfo, CalibrationInput, resolve_calibration
 
 
@@ -69,6 +73,8 @@ class CrackRegionMetrics:
     mesh_area_calibrated: float  # Eq. (22): mu^2 * (X2 - X1) * (Y2 - Y1)
     skeleton_iterations_K: int  # Eq. (18)
     junction_count: int
+    euclidean_length_px: float = 0.0
+    euclidean_length_calibrated: float = 0.0
     width_samples: List[WidthSample] = field(default_factory=list)
 
 
@@ -99,6 +105,8 @@ class CrackMeasurementSummary:
     skeleton_mask: np.ndarray
     lantuejoul_skeleton_mask: np.ndarray
     labels_map: np.ndarray
+    total_euclidean_length_px: float = 0.0
+    total_euclidean_length_calibrated: float = 0.0
     regions: List[CrackRegionMetrics] = field(default_factory=list)
     width_samples: List[WidthSample] = field(default_factory=list)
 
@@ -114,6 +122,10 @@ class CrackMeasurementSummary:
             "total_skeleton_pixels_l": self.total_skeleton_pixels_l,
             "total_length_px": round(self.total_length_px, 3),
             "total_length_calibrated": round(self.total_length_calibrated, 3),
+            "total_euclidean_length_px": round(self.total_euclidean_length_px, 3),
+            "total_euclidean_length_calibrated": round(
+                self.total_euclidean_length_calibrated, 3
+            ),
             "min_width_px": round(self.min_width_px, 3),
             "max_width_px": round(self.max_width_px, 3),
             "avg_width_px": round(self.avg_width_px, 3),
@@ -137,6 +149,37 @@ def _count_8_neighbors(binary_01: np.ndarray) -> np.ndarray:
         binary_01.astype(np.uint8), ddepth=-1, kernel=kernel, borderType=cv2.BORDER_CONSTANT
     )
     return counts * binary_01
+
+
+def _compute_euclidean_skeleton_length(skel_mask: np.ndarray) -> float:
+    """Compute diagonal-aware 8-connected Euclidean arc length of a 1-px skeleton.
+
+    Counts horizontal/vertical steps as 1.0 px and unbridged diagonal steps as
+    sqrt(2) px, eliminating the ~29.3% underestimation on 45-degree cracks.
+    """
+    skel_01 = skel_mask > 0
+    n_px = int(np.count_nonzero(skel_01))
+    if n_px == 0:
+        return 0.0
+    if n_px == 1:
+        return 1.0
+
+    h_edges = int(np.count_nonzero(skel_01[:, :-1] & skel_01[:, 1:]))
+    v_edges = int(np.count_nonzero(skel_01[:-1, :] & skel_01[1:, :]))
+    # Exclude diagonal pairs already connected via a 4-connected corner
+    d1 = int(
+        np.count_nonzero(
+            skel_01[:-1, :-1] & skel_01[1:, 1:] & (~skel_01[:-1, 1:]) & (~skel_01[1:, :-1])
+        )
+    )
+    d2 = int(
+        np.count_nonzero(
+            skel_01[:-1, 1:] & skel_01[1:, :-1] & (~skel_01[:-1, :-1]) & (~skel_01[1:, 1:])
+        )
+    )
+    arc = float(h_edges + v_edges) + math.sqrt(2.0) * float(d1 + d2)
+    # Add 1.0 endpoint pixel span for open curves so a 100-px straight line measures ~100 px
+    return max(1.0, arc + 1.0)
 
 
 def _split_skeleton_branches(skel_mask: np.ndarray) -> Tuple[np.ndarray, int]:
@@ -279,6 +322,7 @@ def measure_cracks(
     skeleton_method: SkeletonMethod = "refined",
     width_sample_step: int = 5,
     min_component_area: int = 1,
+    spur_prune_px: int = 4,
 ) -> CrackMeasurementSummary:
     """Measure crack length, width, pixel area, and mesh area from a binary mask.
 
@@ -367,7 +411,12 @@ def measure_cracks(
 
         # Eqs. (16)-(18): Skeletonization on compact ROI
         skel_res = extract_skeleton(padded_mask, method=skeleton_method)
-        skel_inner = skel_res.skeleton_mask[1:-1, 1:-1]
+        active_skel = (
+            prune_skeleton_spurs(skel_res.skeleton_mask, max_spur_length=spur_prune_px)
+            if (skeleton_method == "refined" and spur_prune_px > 0)
+            else skel_res.skeleton_mask
+        )
+        skel_inner = active_skel[1:-1, 1:-1]
         lant_inner = skel_res.lantuejoul_mask[1:-1, 1:-1]
 
         full_skeleton[by : by + bh, bx : bx + bw] = cv2.bitwise_or(
@@ -380,14 +429,17 @@ def measure_cracks(
 
         # Eq. (21): Unrefined crack pixel count E
         E_comp = comp_area
-        l_comp = max(1, skel_res.skeleton_pixel_count)
+        l_comp_raw = int(np.count_nonzero(active_skel))
+        l_comp = max(1, l_comp_raw)
         length_px = float(l_comp)
         length_cal = mu * length_px  # L = mu * l
+        euclid_px = _compute_euclidean_skeleton_length(active_skel)
+        euclid_cal = mu * euclid_px
 
         # Eqs. (19)-(20): Vertical/normal line widths along split skeleton in ROI
         samples_roi, junction_count = _sample_crack_widths(
             comp_mask=padded_mask,
-            comp_skel=skel_res.skeleton_mask,
+            comp_skel=active_skel,
             crack_id=crack_idx,
             mu=mu,
             sample_step=width_sample_step,
@@ -438,7 +490,7 @@ def measure_cracks(
                 crack_id=crack_idx,
                 crack_type=crack_type,
                 pixel_count_E=E_comp,
-                skeleton_pixels_l=skel_res.skeleton_pixel_count,
+                skeleton_pixels_l=l_comp_raw,
                 length_px=length_px,
                 length_calibrated=length_cal,
                 min_width_px=min_w_px,
@@ -459,6 +511,8 @@ def measure_cracks(
                 mesh_area_calibrated=mesh_cal,
                 skeleton_iterations_K=skel_res.iterations_K,
                 junction_count=junction_count,
+                euclidean_length_px=euclid_px,
+                euclidean_length_calibrated=euclid_cal,
                 width_samples=samples,
             )
         )
@@ -499,6 +553,8 @@ def measure_cracks(
     total_l = sum(r.skeleton_pixels_l for r in regions)
     total_length_px = float(total_l)
     total_length_cal = mu * total_length_px
+    total_euclid_px = sum(r.euclidean_length_px for r in regions)
+    total_euclid_cal = mu * total_euclid_px
 
     total_avg_w_px = float(total_E) / float(max(1, total_l))
     total_avg_w_cal = mu * total_avg_w_px
@@ -541,6 +597,8 @@ def measure_cracks(
         skeleton_mask=full_skeleton,
         lantuejoul_skeleton_mask=full_lantuejoul,
         labels_map=clean_labels,
+        total_euclidean_length_px=total_euclid_px,
+        total_euclidean_length_calibrated=total_euclid_cal,
         regions=regions,
         width_samples=all_samples,
     )

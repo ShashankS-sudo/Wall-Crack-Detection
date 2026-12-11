@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 DenoiseMethod = Literal["bilateral", "gaussian", "median", "none"]
+IlluminationMethod = Literal["morphological", "retinex"]
 ColorSpace = Literal["BGR", "RGB", "GRAY"]
 
 
@@ -22,7 +23,9 @@ class PreprocessingConfig:
 
     max_dimension: Optional[int] = 1400
     normalize_illumination: bool = True
+    illumination_method: IlluminationMethod = "morphological"
     illumination_kernel_size: int = 51
+    clamp_specular: bool = False
     denoise_method: DenoiseMethod = "bilateral"
     bilateral_d: int = 7
     bilateral_sigma_color: float = 50.0
@@ -121,6 +124,101 @@ def normalize_illumination(gray: np.ndarray, kernel_size: int = 51) -> np.ndarra
     return np.clip(corrected, 0, 255).astype(np.uint8)
 
 
+def clamp_specular_glare(
+    gray: np.ndarray, kernel_size: int = 41, max_excess: float = 28.0
+) -> np.ndarray:
+    """Clamp bright specular reflections on wet/glossy surfaces to local median envelope."""
+    k = _ensure_odd(kernel_size, minimum=15)
+    gray_f = gray.astype(np.float32)
+    local_bg = cv2.boxFilter(
+        gray_f, ddepth=-1, ksize=(k, k), borderType=cv2.BORDER_REPLICATE
+    )
+    clamped = np.minimum(gray_f, local_bg + float(max_excess))
+    return np.clip(clamped, 0, 255).astype(np.uint8)
+
+
+def normalize_illumination_retinex(
+    gray: np.ndarray,
+    sigmas: Tuple[float, ...] = (15.0, 45.0, 95.0),
+) -> np.ndarray:
+    """Multi-scale Retinex-style ratio illumination normalization (zero AI/ML).
+
+    Divides intensity by a multi-scale Gaussian illumination estimate and rescales
+    to preserve the surface's median reflectance while flattening harsh sun/shadow ramps.
+    """
+    gray_f = np.maximum(gray.astype(np.float32), 1.0)
+    log_img = np.log1p(gray_f)
+    acc = np.zeros_like(gray_f)
+    for sigma in sigmas:
+        illum = np.maximum(
+            cv2.GaussianBlur(gray_f, (0, 0), float(sigma), borderType=cv2.BORDER_REPLICATE),
+            1.0,
+        )
+        acc += log_img - np.log1p(illum)
+    retinex = acc / float(max(1, len(sigmas)))
+
+    # Map centered log-reflectance back to uint8 around bright concrete/wall baseline (~205)
+    target_mean = min(220.0, max(165.0, float(np.percentile(gray_f, 75))))
+    restored = target_mean * np.exp(retinex)
+    return np.clip(restored, 0, 255).astype(np.uint8)
+
+
+def compute_chromatic_stain_gate(
+    image: np.ndarray,
+    color_space: ColorSpace = "BGR",
+    window_size: int = 51,
+) -> np.ndarray:
+    """Compute a [0.22, 1.0] gate suppressing high-chroma stains/rust/paint vs cracks.
+
+    Genuine structural cracks are dark, low-chroma crevices (strong L* drop with
+    minimal a*/b* shift relative to local surface color). Rust runs, water stains,
+    algae, and colored markings exhibit large local chromaticity excursions.
+    """
+    h, w = image.shape[:2]
+    if image.ndim < 3 or image.shape[2] < 3 or color_space == "GRAY":
+        return np.ones((h, w), dtype=np.float32)
+
+    rgb_or_bgr = image[:, :, :3]
+    if rgb_or_bgr.dtype != np.uint8:
+        rgb_or_bgr = np.clip(rgb_or_bgr, 0, 255).astype(np.uint8)
+
+    # Fast bypass for monochrome/synthetic gray-in-RGB images
+    c0, c1, c2 = rgb_or_bgr[:, :, 0], rgb_or_bgr[:, :, 1], rgb_or_bgr[:, :, 2]
+    if int(np.max(cv2.absdiff(c0, c1))) <= 3 and int(np.max(cv2.absdiff(c1, c2))) <= 3:
+        return np.ones((h, w), dtype=np.float32)
+
+    code = cv2.COLOR_RGB2Lab if color_space == "RGB" else cv2.COLOR_BGR2Lab
+    # Chroma/stain fields are spatially smooth; computing at 0.5x on large images is ~8x faster
+    scale_down = max(h, w) > 700
+    if scale_down:
+        sw, sh = max(32, w // 2), max(32, h // 2)
+        small = cv2.resize(rgb_or_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        lab = cv2.cvtColor(small, code).astype(np.float32)
+        k = _ensure_odd(max(9, window_size // 2), minimum=9)
+    else:
+        lab = cv2.cvtColor(rgb_or_bgr, code).astype(np.float32)
+        k = _ensure_odd(window_size, minimum=15)
+
+    l_ch, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    l_bg = cv2.boxFilter(l_ch, ddepth=-1, ksize=(k, k), borderType=cv2.BORDER_REPLICATE)
+    a_bg = cv2.boxFilter(a_ch, ddepth=-1, ksize=(k, k), borderType=cv2.BORDER_REPLICATE)
+    b_bg = cv2.boxFilter(b_ch, ddepth=-1, ksize=(k, k), borderType=cv2.BORDER_REPLICATE)
+
+    delta_l = np.maximum(0.0, l_bg - l_ch)
+    delta_c = np.sqrt((a_ch - a_bg) ** 2 + (b_ch - b_bg) ** 2)
+
+    # Only penalize regions with noticeable chroma shift (> 8 Lab units)
+    chroma_active = np.clip((delta_c - 8.0) / 8.0, 0.0, 1.0)
+    chroma_ratio = delta_c / np.maximum(delta_l + 4.0, 8.0)
+    ratio_pen = np.clip((chroma_ratio - 0.42) / 0.45, 0.0, 0.92)
+    abs_pen = np.clip((delta_c - 16.0) / 18.0, 0.0, 0.92)
+    penalty = np.maximum(ratio_pen, abs_pen) * chroma_active
+    gate = (1.0 - penalty).astype(np.float32)
+    if scale_down:
+        gate = cv2.resize(gate, (w, h), interpolation=cv2.INTER_LINEAR)
+    return gate
+
+
 def reduce_noise(
     gray: np.ndarray,
     method: DenoiseMethod = "bilateral",
@@ -172,10 +270,21 @@ def preprocess_image(
     resized, scale_factor = resize_image(image, max_dimension=cfg.max_dimension)
     gray = to_grayscale(resized, color_space=color_space)
 
+    working_gray = (
+        clamp_specular_glare(gray, kernel_size=cfg.illumination_kernel_size)
+        if cfg.clamp_specular
+        else gray
+    )
+
     if cfg.normalize_illumination:
-        illum = normalize_illumination(gray, kernel_size=cfg.illumination_kernel_size)
+        if cfg.illumination_method == "retinex":
+            illum = normalize_illumination_retinex(working_gray)
+        else:
+            illum = normalize_illumination(
+                working_gray, kernel_size=cfg.illumination_kernel_size
+            )
     else:
-        illum = gray.copy()
+        illum = working_gray.copy()
 
     denoised = reduce_noise(
         illum,
