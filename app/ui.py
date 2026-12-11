@@ -26,6 +26,7 @@ DEMO_SAMPLE_NAMES = [
     "Concrete Linear Crack",
     "Branched Network Crack",
     "Thin Hairline Plaster Crack",
+    "Incipient Pre-Crack & Coalescing Tips",
     "Shadow & Stain Only (Negative Sample)",
     "Asphalt Road Crack + Reference Ruler",
 ]
@@ -68,6 +69,25 @@ def generate_demo_image(sample_name: str) -> np.ndarray:
         cv2.polylines(rgb, [pts], False, (65, 65, 65), thickness=2, lineType=cv2.LINE_AA)
         return rgb
 
+    if sample_name == "Incipient Pre-Crack & Coalescing Tips":
+        base = rng.normal(188, 5, (h, w)).astype(np.uint8)
+        rgb = cv2.cvtColor(base, cv2.COLOR_GRAY2RGB)
+        # Left crack propagating rightward toward a faint precursor & right crack tip
+        cv2.line(rgb, (50, 230), (235, 235), (35, 35, 35), thickness=5, lineType=cv2.LINE_AA)
+        cv2.line(rgb, (235, 235), (290, 238), (156, 156, 156), thickness=2, lineType=cv2.LINE_AA)
+        # Right crack approaching left crack (coalescence hazard)
+        cv2.line(rgb, (315, 240), (570, 245), (35, 35, 35), thickness=5, lineType=cv2.LINE_AA)
+        # Faint sub-threshold micro-fissure elsewhere on the wall
+        cv2.polylines(
+            rgb,
+            [np.array([[130, 95], [220, 115], [320, 130]], np.int32)],
+            False,
+            (158, 158, 158),
+            thickness=2,
+            lineType=cv2.LINE_AA,
+        )
+        return rgb
+
     if sample_name == "Shadow & Stain Only (Negative Sample)":
         base = rng.normal(190, 6, (h, w)).astype(np.float32)
         yy, xx = np.mgrid[0:h, 0:w]
@@ -98,6 +118,21 @@ def generate_demo_image(sample_name: str) -> np.ndarray:
         2,
     )
     return rgb
+
+
+def generate_temporal_followup_demo(baseline_rgb: np.ndarray) -> np.ndarray:
+    """Create a synthetic T2 follow-up showing tip elongation, widening, and slight camera shift."""
+    h, w = baseline_rgb.shape[:2]
+    t2 = baseline_rgb.copy()
+    # Elongate existing crack & add a new secondary branch + emerging pre-crack darkening
+    cv2.line(t2, (int(w * 0.48), int(h * 0.50)), (int(w * 0.72), int(h * 0.54)), (32, 32, 32), thickness=6, lineType=cv2.LINE_AA)
+    cv2.line(t2, (int(w * 0.35), int(h * 0.45)), (int(w * 0.42), int(h * 0.25)), (38, 38, 38), thickness=3, lineType=cv2.LINE_AA)
+    cv2.line(t2, (int(w * 0.72), int(h * 0.54)), (int(w * 0.85), int(h * 0.58)), (148, 148, 148), thickness=2, lineType=cv2.LINE_AA)
+    # Apply slight camera shift + rotation to exercise homography registration
+    mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 1.2, 1.01)
+    mat[0, 2] += 6.0
+    mat[1, 2] -= 4.0
+    return cv2.warpAffine(t2, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
 def _render_calibration_controls(

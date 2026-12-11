@@ -75,6 +75,9 @@ class CrackRegionMetrics:
     junction_count: int
     euclidean_length_px: float = 0.0
     euclidean_length_calibrated: float = 0.0
+    severity_band: str = "Hairline"
+    development_risk_score: float = 0.0
+    development_risk_level: str = "Low"
     width_samples: List[WidthSample] = field(default_factory=list)
 
 
@@ -107,6 +110,9 @@ class CrackMeasurementSummary:
     labels_map: np.ndarray
     total_euclidean_length_px: float = 0.0
     total_euclidean_length_calibrated: float = 0.0
+    overall_severity_band: str = "None"
+    development_risk_score: float = 0.0
+    development_risk_level: str = "Low"
     regions: List[CrackRegionMetrics] = field(default_factory=list)
     width_samples: List[WidthSample] = field(default_factory=list)
 
@@ -139,7 +145,104 @@ class CrackMeasurementSummary:
             "overall_mesh_area_calibrated": round(self.overall_mesh_area_calibrated, 3),
             "crack_rate_percent": round(self.crack_rate_percent, 4),
             "skeleton_iterations_K": self.skeleton_iterations_K,
+            "overall_severity_band": self.overall_severity_band,
+            "development_risk_score": round(self.development_risk_score, 1),
+            "development_risk_level": self.development_risk_level,
         }
+
+
+def classify_width_severity(width_value: float, is_calibrated: bool) -> str:
+    """Classify crack width into standard structural inspection severity bands."""
+    if width_value <= 0.0:
+        return "None"
+    if is_calibrated:
+        # Aligned with ACI 224R / Eurocode 2 surface crack width thresholds (mm)
+        if width_value < 0.2:
+            return "Hairline"
+        if width_value < 0.4:
+            return "Fine"
+        if width_value < 1.0:
+            return "Moderate"
+        return "Severe"
+    if width_value < 2.5:
+        return "Hairline"
+    if width_value < 5.0:
+        return "Fine"
+    if width_value < 12.0:
+        return "Moderate"
+    return "Severe"
+
+
+def _risk_level_from_score(score: float) -> str:
+    if score >= 75.0:
+        return "Critical"
+    if score >= 50.0:
+        return "High"
+    if score >= 25.0:
+        return "Watch"
+    return "Low"
+
+
+def enrich_development_risk(
+    summary: CrackMeasurementSummary,
+    incipient_res: Any = None,
+    propagation_res: Any = None,
+) -> CrackMeasurementSummary:
+    """Update regional and overall Crack Development Risk Scores (0..100, no AI/ML).
+
+    Combines geometric severity (width, branching junctions) with classical precursor
+    indicators (tip propagation trajectories, coalescence alerts, spalling halo, crazing).
+    """
+    is_cal = summary.calibration.is_calibrated
+    width_ref = 1.0 if is_cal else 12.0
+
+    traj_by_crack: Dict[int, List[Any]] = {}
+    coal_by_crack: Dict[int, float] = {}
+    if propagation_res is not None:
+        for t in getattr(propagation_res, "trajectories", []):
+            traj_by_crack.setdefault(t.crack_id, []).append(t)
+        for c in getattr(propagation_res, "coalescence_alerts", []):
+            coal_by_crack[c.crack_id_a] = max(coal_by_crack.get(c.crack_id_a, 0.0), c.risk_score)
+            coal_by_crack[c.crack_id_b] = max(coal_by_crack.get(c.crack_id_b, 0.0), c.risk_score)
+
+    spalling_ratio = float(getattr(incipient_res, "spalling_halo_ratio", 0.0)) if incipient_res is not None else 0.0
+    crazing_pct = float(getattr(incipient_res, "crazing_zone_percent", 0.0)) if incipient_res is not None else 0.0
+    proto_px = int(getattr(incipient_res, "proto_crack_pixel_count", 0)) if incipient_res is not None else 0
+
+    max_region_risk = 0.0
+    for r in summary.regions:
+        w_val = r.max_width_calibrated if is_cal else r.max_width_px
+        r.severity_band = classify_width_severity(w_val, is_cal)
+        w_score = min(1.0, w_val / width_ref) * 35.0
+        j_score = min(1.0, float(r.junction_count) / 3.0) * 18.0
+        len_score = min(1.0, r.euclidean_length_px / 350.0) * 12.0
+
+        trajs = traj_by_crack.get(r.crack_id, [])
+        prop_conf = max((t.confidence for t in trajs), default=0.0)
+        prop_score = prop_conf * 20.0
+        coal_score = coal_by_crack.get(r.crack_id, 0.0) * 15.0
+        halo_score = min(1.0, spalling_ratio * 2.5) * 10.0
+
+        total = float(np.clip(w_score + j_score + len_score + prop_score + coal_score + halo_score, 0.0, 100.0))
+        r.development_risk_score = round(total, 1)
+        r.development_risk_level = _risk_level_from_score(total)
+        max_region_risk = max(max_region_risk, total)
+
+    if summary.crack_count == 0:
+        # Even with 0 confirmed cracks, incipient proto-cracks & crazing can raise Watch risk
+        proto_factor = min(1.0, float(proto_px) / 400.0) * 25.0
+        craz_factor = min(1.0, crazing_pct / 20.0) * 20.0
+        overall_risk = float(np.clip(proto_factor + craz_factor, 0.0, 100.0))
+        summary.overall_severity_band = "None"
+    else:
+        w_overall = summary.max_width_calibrated if is_cal else summary.max_width_px
+        summary.overall_severity_band = classify_width_severity(w_overall, is_cal)
+        craz_bonus = min(10.0, crazing_pct * 0.5)
+        overall_risk = float(np.clip(max_region_risk + craz_bonus * 0.4, 0.0, 100.0))
+
+    summary.development_risk_score = round(overall_risk, 1)
+    summary.development_risk_level = _risk_level_from_score(overall_risk)
+    return summary
 
 
 def _count_8_neighbors(binary_01: np.ndarray) -> np.ndarray:
@@ -573,7 +676,7 @@ def measure_cracks(
     total_actual_area_cal = (mu * mu) * total_actual_area_px2
     crack_rate_pct = (float(total_E) / float(max(1, height * width))) * 100.0
 
-    return CrackMeasurementSummary(
+    summary = CrackMeasurementSummary(
         crack_count=len(regions),
         image_shape=(height, width),
         calibration=cal,
@@ -602,3 +705,4 @@ def measure_cracks(
         regions=regions,
         width_samples=all_samples,
     )
+    return enrich_development_risk(summary)

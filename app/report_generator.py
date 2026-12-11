@@ -24,6 +24,9 @@ def build_regions_dataframe(summary: CrackMeasurementSummary) -> pd.DataFrame:
             {
                 "crack_id": r.crack_id,
                 "crack_type": r.crack_type,
+                "severity_band": r.severity_band,
+                "development_risk_score": r.development_risk_score,
+                "development_risk_level": r.development_risk_level,
                 "pixel_count_E": r.pixel_count_E,
                 "skeleton_pixels_l": r.skeleton_pixels_l,
                 "skeleton_iterations_K": r.skeleton_iterations_K,
@@ -49,6 +52,9 @@ def build_regions_dataframe(summary: CrackMeasurementSummary) -> pd.DataFrame:
             columns=[
                 "crack_id",
                 "crack_type",
+                "severity_band",
+                "development_risk_score",
+                "development_risk_level",
                 "pixel_count_E",
                 "skeleton_pixels_l",
                 "skeleton_iterations_K",
@@ -107,6 +113,9 @@ def build_summary_dataframe(
                     summary.overall_mesh_area_calibrated, 3
                 ),
                 "crack_rate_percent": round(summary.crack_rate_percent, 4),
+                "overall_severity_band": summary.overall_severity_band,
+                "development_risk_score": round(summary.development_risk_score, 1),
+                "development_risk_level": summary.development_risk_level,
                 "overall_bbox": f"({x1},{y1})-({x2},{y2})",
             }
         ]

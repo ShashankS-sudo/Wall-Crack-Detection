@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import cv2
 import numpy as np
@@ -94,6 +94,86 @@ def create_highlighted_overlay(
     return blended
 
 
+def create_potential_development_overlay(
+    image_rgb: np.ndarray,
+    crack_mask: np.ndarray,
+    incipient_res: Any = None,
+    propagation_res: Any = None,
+) -> np.ndarray:
+    """Render confirmed cracks, proto-cracks, spalling halos, and tip propagation cones."""
+    if image_rgb.ndim == 2:
+        base = cv2.cvtColor(image_rgb, cv2.COLOR_GRAY2RGB)
+    else:
+        base = image_rgb[:, :, :3].copy()
+
+    overlay = base.copy()
+
+    # Warm amber wash on sub-threshold proto-crack & crazing hotspots
+    if incipient_res is not None:
+        heat = getattr(incipient_res, "proto_crack_heatmap", None)
+        if heat is not None and heat.shape == base.shape[:2]:
+            warm = np.clip((heat - 0.20) / 0.65, 0.0, 1.0)
+            overlay[:, :, 0] = np.clip(overlay[:, :, 0].astype(np.float32) + warm * 110.0, 0, 255).astype(np.uint8)
+            overlay[:, :, 1] = np.clip(overlay[:, :, 1].astype(np.float32) + warm * 55.0, 0, 255).astype(np.uint8)
+
+        spall = getattr(incipient_res, "spalling_halo_mask", None)
+        if spall is not None and spall.shape == base.shape[:2]:
+            overlay[spall > 0] = (210, 65, 220)
+
+        proto = getattr(incipient_res, "proto_crack_mask", None)
+        if proto is not None and proto.shape == base.shape[:2]:
+            overlay[proto > 0] = (255, 165, 20)
+
+    # Subtle crimson on confirmed cracks
+    overlay[crack_mask > 0] = (225, 45, 45)
+    blended = cv2.addWeighted(overlay, 0.50, base, 0.50, 0.0)
+
+    # Cyan forward-propagation trajectories & arrowheads
+    if propagation_res is not None:
+        for traj in getattr(propagation_res, "trajectories", []):
+            pts = traj.predicted_path
+            if len(pts) >= 2:
+                pts_arr = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
+                cv2.polylines(blended, [pts_arr], False, (30, 225, 255), thickness=2, lineType=cv2.LINE_AA)
+                p_start = pts[max(0, len(pts) - 4)]
+                p_end = pts[-1]
+                cv2.arrowedLine(
+                    blended,
+                    p_start,
+                    p_end,
+                    (30, 225, 255),
+                    thickness=2,
+                    tipLength=0.45,
+                    line_type=cv2.LINE_AA,
+                )
+                cv2.circle(blended, traj.tip_xy, 4, (255, 255, 255), -1)
+
+        # Bright yellow coalescence risk bridges
+        for alert in getattr(propagation_res, "coalescence_alerts", []):
+            cv2.line(
+                blended,
+                alert.point_a_xy,
+                alert.point_b_xy,
+                (255, 235, 40),
+                thickness=2,
+                lineType=cv2.LINE_AA,
+            )
+            mid_x = (alert.point_a_xy[0] + alert.point_b_xy[0]) // 2
+            mid_y = (alert.point_a_xy[1] + alert.point_b_xy[1]) // 2
+            cv2.putText(
+                blended,
+                f"Coalesce {alert.risk_score:.0%}",
+                (mid_x + 4, max(14, mid_y - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (255, 240, 80),
+                1,
+                cv2.LINE_AA,
+            )
+
+    return blended
+
+
 def render_metrics_and_formulas(summary: CrackMeasurementSummary) -> None:
     """Display KPI cards and live PDF Eq. (16)-(22) mathematical breakdowns."""
     unit = summary.calibration.length_unit
@@ -117,7 +197,12 @@ def render_metrics_and_formulas(summary: CrackMeasurementSummary) -> None:
     c7.metric(
         "Mesh Area (S)", f"{summary.overall_mesh_area_calibrated:.2f} {area_unit}"
     )
-    c8.metric("Crack Rate (C_K)", f"{summary.crack_rate_percent:.3f} %")
+    c8.metric(
+        "Dev Risk / Severity",
+        f"{summary.development_risk_level} ({summary.development_risk_score:.0f}/100)",
+        delta=f"Band: {summary.overall_severity_band} | C_K={summary.crack_rate_percent:.2f}%",
+        delta_color="off",
+    )
 
     with st.expander("PDF Mathematical Formulas & Live Values (Liu 2022, Eqs. 16–22)"):
         x1, x2, y1, y2 = summary.overall_bbox
