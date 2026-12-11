@@ -17,7 +17,6 @@ from typing import Dict, List, Tuple
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter
 from skimage.morphology import skeletonize as skimage_skeletonize
 
 from steger_detection.steger_ridge import StegerValleyMap, _sample_bilinear
@@ -54,9 +53,10 @@ def _bounded_dijkstra_link(
     cost_grid: np.ndarray,
     start_xy: Tuple[int, int],
     goal_xy: Tuple[int, int],
-    pad: int = 10,
+    max_mean_cost: float,
+    pad: int = 8,
 ) -> Tuple[List[Tuple[int, int]], float]:
-    """Find minimum-cost 8-connected path between two endpoints in a local ROI."""
+    """Find minimum-cost 8-connected path between two endpoints with cost pruning."""
     h, w = cost_grid.shape
     x0 = max(0, min(start_xy[0], goal_xy[0]) - pad)
     x1 = min(w - 1, max(start_xy[0], goal_xy[0]) + pad)
@@ -65,6 +65,15 @@ def _bounded_dijkstra_link(
 
     roi = cost_grid[y0 : y1 + 1, x0 : x1 + 1]
     rh, rw = roi.shape
+
+    euclid = max(
+        1.0,
+        math.hypot(float(goal_xy[0] - start_xy[0]), float(goal_xy[1] - start_xy[1])),
+    )
+    max_total_cost = max_mean_cost * euclid
+    # Fast lower-bound rejection: even the minimum pixel cost cannot meet budget
+    if float(np.min(roi)) * euclid > max_total_cost:
+        return [], float("inf")
 
     sx, sy = start_xy[0] - x0, start_xy[1] - y0
     gx, gy = goal_xy[0] - x0, goal_xy[1] - y0
@@ -88,6 +97,8 @@ def _bounded_dijkstra_link(
     found = False
     while pq:
         cur_d, cx, cy = heapq.heappop(pq)
+        if cur_d > max_total_cost:
+            break
         if cur_d > float(dist[cy, cx]):
             continue
         if cx == gx and cy == gy:
@@ -98,7 +109,7 @@ def _bounded_dijkstra_link(
             nx, ny = cx + dx, cy + dy
             if 0 <= nx < rw and 0 <= ny < rh:
                 nd = cur_d + step_len * float(roi[ny, nx])
-                if nd < float(dist[ny, nx]):
+                if nd <= max_total_cost and nd < float(dist[ny, nx]):
                     dist[ny, nx] = nd
                     parent[(nx, ny)] = (cx, cy)
                     heapq.heappush(pq, (nd, nx, ny))
@@ -114,7 +125,6 @@ def _bounded_dijkstra_link(
     path_local.append((sx + x0, sy + y0))
     path_local.reverse()
 
-    euclid = max(1.0, math.hypot(float(goal_xy[0] - start_xy[0]), float(goal_xy[1] - start_xy[1])))
     mean_cost = float(dist[gy, gx]) / euclid
     return path_local, mean_cost
 
@@ -131,19 +141,26 @@ def link_crack_paths(
     if not np.any(seed_mask):
         return np.zeros(seed_mask.shape, dtype=np.uint8)
 
-    # Remove tiny seed dots before linking so noise cannot bridge to noise
+    # Remove tiny seed dots before linking using O(1) LUT
     num_raw, raw_labels, raw_stats, _ = cv2.connectedComponentsWithStats(
         seed_mask.astype(np.uint8), connectivity=8
     )
-    filtered_seeds = np.zeros(seed_mask.shape, dtype=bool)
-    for lid in range(1, num_raw):
-        if int(raw_stats[lid, cv2.CC_STAT_AREA]) >= 4:
-            filtered_seeds[raw_labels == lid] = True
+    keep_seed = raw_stats[:, cv2.CC_STAT_AREA] >= 4
+    keep_seed[0] = False
+    filtered_seeds = keep_seed[raw_labels]
 
     if not np.any(filtered_seeds):
         return np.zeros(seed_mask.shape, dtype=np.uint8)
 
-    skel_01 = skimage_skeletonize(filtered_seeds).astype(np.uint8)
+    # Skeletonize only inside active foreground bounding box
+    fys, fxs = np.where(filtered_seeds)
+    fy0, fy1 = int(fys.min()), int(fys.max()) + 1
+    fx0, fx1 = int(fxs.min()), int(fxs.max()) + 1
+    skel_01 = np.zeros(seed_mask.shape, dtype=np.uint8)
+    skel_01[fy0:fy1, fx0:fx1] = skimage_skeletonize(
+        filtered_seeds[fy0:fy1, fx0:fx1]
+    ).astype(np.uint8)
+
     num_comp, labels = cv2.connectedComponents(skel_01, connectivity=8)
 
     if num_comp > 2 and max_link_gap >= 2:
@@ -157,15 +174,25 @@ def link_crack_paths(
         ep_mask = (skel_01 > 0) & (n_counts == 1)
         ey, ex = np.where(ep_mask)
 
-        comp_pts: Dict[int, np.ndarray] = {}
+        # Group all skeleton points by component ID in one vectorized pass
+        sy, sx = np.where(skel_01 > 0)
+        s_labels = labels[sy, sx]
+        order = np.argsort(s_labels, kind="mergesort")
+        sorted_labels = s_labels[order]
+        sorted_pts = np.column_stack((sx[order], sy[order]))
+        unique_cids, start_idx = np.unique(sorted_labels, return_index=True)
+        end_idx = np.append(start_idx[1:], len(sorted_labels))
+        comp_pts: Dict[int, np.ndarray] = {
+            int(cid): sorted_pts[s:e]
+            for cid, s, e in zip(unique_cids, start_idx, end_idx)
+            if cid > 0
+        }
+
         endpoints: List[Tuple[int, int, int, float, float]] = []
         for px, py in zip(ex.tolist(), ey.tolist()):
             cid = int(labels[py, px])
-            if cid <= 0:
+            if cid <= 0 or cid not in comp_pts:
                 continue
-            if cid not in comp_pts:
-                cys, cxs = np.where(labels == cid)
-                comp_pts[cid] = np.column_stack((cxs, cys))
             ux, uy = _endpoint_tangent(comp_pts[cid], (px, py))
             if ux == 0.0 and uy == 0.0:
                 continue
@@ -196,7 +223,9 @@ def link_crack_paths(
                 continue
             _, x1, y1, _, _ = endpoints[i]
             _, x2, y2, _, _ = endpoints[j]
-            path, mean_cost = _bounded_dijkstra_link(cost_grid, (x1, y1), (x2, y2))
+            path, mean_cost = _bounded_dijkstra_link(
+                cost_grid, (x1, y1), (x2, y2), max_mean_cost=max_mean_path_cost
+            )
             if (
                 path
                 and mean_cost <= max_mean_path_cost
@@ -207,17 +236,25 @@ def link_crack_paths(
                 used_ep.add(i)
                 used_ep.add(j)
 
-    # Re-skeletonize cleanly and remove short isolated clutter segments
-    clean_skel = skimage_skeletonize(skel_01 > 0).astype(np.uint8)
+    # Re-skeletonize inside bounding box and prune short isolated clutter via LUT
+    cys, cxs = np.where(skel_01 > 0)
+    if cys.size == 0:
+        return np.zeros(seed_mask.shape, dtype=np.uint8)
+    cy0, cy1 = int(cys.min()), int(cys.max()) + 1
+    cx0, cx1 = int(cxs.min()), int(cxs.max()) + 1
+    clean_skel = np.zeros(seed_mask.shape, dtype=np.uint8)
+    clean_skel[cy0:cy1, cx0:cx1] = skimage_skeletonize(
+        skel_01[cy0:cy1, cx0:cx1] > 0
+    ).astype(np.uint8)
+
     n_final, f_labels, f_stats, _ = cv2.connectedComponentsWithStats(
         clean_skel, connectivity=8
     )
-    out_skel = np.zeros(seed_mask.shape, dtype=np.uint8)
-    for lid in range(1, n_final):
-        if int(f_stats[lid, cv2.CC_STAT_AREA]) >= min_path_pixels:
-            out_skel[f_labels == lid] = 255
-
-    return out_skel
+    keep_out = np.where(
+        f_stats[:, cv2.CC_STAT_AREA] >= min_path_pixels, np.uint8(255), np.uint8(0)
+    )
+    keep_out[0] = 0
+    return keep_out[f_labels]
 
 
 def fill_crack_width_to_edges(
@@ -232,7 +269,7 @@ def fill_crack_width_to_edges(
         return np.zeros(centerline_mask.shape, dtype=np.uint8)
 
     h, w = gray.shape
-    smooth = gaussian_filter(gray.astype(np.float32), sigma=0.5, mode="nearest")
+    smooth = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 0.5, borderType=cv2.BORDER_REPLICATE)
     ys, xs = np.where(centerline_mask > 0)
 
     n_pts = xs.size

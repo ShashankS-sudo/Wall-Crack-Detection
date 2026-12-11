@@ -74,3 +74,25 @@ def test_steger_edge_fill_preserves_width_for_pdf_measurements():
     assert summary.crack_count == 1
     assert 4.0 <= summary.avg_width_px <= 8.5
     assert summary.total_length_px > 200.0
+
+
+def test_steger_detects_wide_spalled_crack_and_rejects_dark_slab_edge():
+    """Simulate a wide concrete crack (18px) crossing near a dark asphalt slab edge."""
+    rng = np.random.default_rng(21)
+    h, w = 420, 640
+    wall = rng.normal(172, 6, (h, w)).astype(np.float32)
+    # Dark slab / asphalt edge on the far right (step edge)
+    wall[:, 540:] = rng.normal(60, 5, (h, w - 540)).astype(np.float32)
+    rgb = cv2.cvtColor(np.clip(wall, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2RGB)
+
+    # Wide spalled crack across the concrete slab
+    cv2.line(rgb, (20, 210), (535, 210), (65, 65, 65), thickness=18, lineType=cv2.LINE_AA)
+
+    res = detect_cracks_steger(rgb, get_steger_preset("Concrete"), color_space="RGB")
+    crack_band = np.count_nonzero(res.mask[185:235, :535])
+    # Step edge away from the crack should not be flagged
+    step_edge_outside = np.count_nonzero(res.mask[:170, 520:560]) + np.count_nonzero(
+        res.mask[250:, 520:560]
+    )
+    assert crack_band > 4000
+    assert step_edge_outside == 0

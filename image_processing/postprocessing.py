@@ -94,7 +94,7 @@ def morphological_refine(
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
         mask, connectivity=8
     )
-    cleaned = np.zeros_like(mask)
+    keep_lut = np.zeros(num_labels, dtype=np.uint8)
 
     for label_id in range(1, num_labels):
         area = int(stats[label_id, cv2.CC_STAT_AREA])
@@ -102,7 +102,11 @@ def morphological_refine(
             continue
 
         if filter_round_blobs and area >= round_blob_area_threshold:
-            comp_mask = (labels == label_id).astype(np.uint8)
+            bx = int(stats[label_id, cv2.CC_STAT_LEFT])
+            by = int(stats[label_id, cv2.CC_STAT_TOP])
+            bw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+            bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+            comp_mask = (labels[by : by + bh, bx : bx + bw] == label_id).astype(np.uint8)
             contours, _ = cv2.findContours(
                 comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
@@ -122,9 +126,9 @@ def morphological_refine(
                 if solidity > max_round_solidity and elongation < min_elongation:
                     continue
 
-        cleaned[labels == label_id] = 255
+        keep_lut[label_id] = 255
 
-    return cleaned
+    return keep_lut[labels]
 
 
 def morphological_skeleton_lantuejoul(
@@ -283,7 +287,12 @@ def bridge_crack_gaps(
         # 0 or 1 foreground component: nothing between separate components to bridge
         return mask
 
-    skel_bool = skimage_skeletonize(mask > 0)
+    skel_ys, skel_xs = np.where(mask > 0)
+    by0, by1 = int(skel_ys.min()), int(skel_ys.max()) + 1
+    bx0, bx1 = int(skel_xs.min()), int(skel_xs.max()) + 1
+    skel_bool = np.zeros(mask.shape, dtype=bool)
+    skel_bool[by0:by1, bx0:bx1] = skimage_skeletonize(mask[by0:by1, bx0:bx1] > 0)
+
     skel_01 = skel_bool.astype(np.uint8)
     neighbor_kernel = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
     n_counts = cv2.filter2D(
@@ -295,16 +304,25 @@ def bridge_crack_gaps(
     if ex.size < 2:
         return mask
 
-    # Collect component skeleton coordinates and endpoint tangent vectors
-    comp_pts: dict[int, np.ndarray] = {}
+    # Group all skeleton points by component ID in one vectorized pass
+    sy, sx = np.where(skel_bool)
+    s_labels = labels[sy, sx]
+    order = np.argsort(s_labels, kind="mergesort")
+    sorted_labels = s_labels[order]
+    sorted_pts = np.column_stack((sx[order], sy[order]))
+    unique_cids, start_idx = np.unique(sorted_labels, return_index=True)
+    end_idx = np.append(start_idx[1:], len(sorted_labels))
+    comp_pts: dict[int, np.ndarray] = {
+        int(cid): sorted_pts[s:e]
+        for cid, s, e in zip(unique_cids, start_idx, end_idx)
+        if cid > 0
+    }
+
     endpoints: List[Tuple[int, int, int, float, float]] = []
     for px, py in zip(ex.tolist(), ey.tolist()):
         comp_id = int(labels[py, px])
-        if comp_id <= 0:
+        if comp_id <= 0 or comp_id not in comp_pts:
             continue
-        if comp_id not in comp_pts:
-            cys, cxs = np.where((labels == comp_id) & skel_bool)
-            comp_pts[comp_id] = np.column_stack((cxs, cys))
         ux, uy = _endpoint_outward_tangent(comp_pts[comp_id], (px, py))
         if ux == 0.0 and uy == 0.0:
             continue

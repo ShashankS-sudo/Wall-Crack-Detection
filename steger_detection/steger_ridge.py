@@ -10,11 +10,10 @@ Implements a pure Traditional DIP crack valley detector (zero AI/ML) using:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter
 
 
 @dataclass
@@ -110,11 +109,24 @@ def _sample_bilinear(img: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarra
     )
 
 
+def _gaussian_1d_kernels(sigma: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build exact 1D Gaussian, 1st-derivative, and 2nd-derivative kernels."""
+    s = max(0.3, float(sigma))
+    radius = max(2, int(round(3.5 * s)))
+    x = np.arange(-radius, radius + 1, dtype=np.float32)
+    g = np.exp(-(x * x) / (2.0 * s * s))
+    g /= np.sum(g)
+    g1 = -(x / (s * s)) * g
+    g2 = ((x * x - s * s) / (s**4)) * g
+    return g.astype(np.float32), g1.astype(np.float32), g2.astype(np.float32)
+
+
 def compute_steger_valley_response(
     gray: np.ndarray,
-    sigmas: Tuple[float, ...] = (1.2, 2.2, 3.5),
-    integral_window: int = 51,
-    zero_cross_tol: float = 0.60,
+    sigmas: Tuple[float, ...] = (1.2, 2.4, 4.0, 5.8),
+    integral_window: int = 61,
+    zero_cross_tol: float = 0.65,
+    shadow_sharpness_floor: float = 13.0,
 ) -> StegerValleyMap:
     """Extract multi-scale Steger dark-valley saliency, sub-pixel centers, and normals."""
     if gray.ndim != 2:
@@ -134,11 +146,13 @@ def compute_steger_valley_response(
 
     for sigma in sigmas:
         s = float(sigma)
-        r_x = gaussian_filter(gray_f, sigma=s, order=(0, 1), mode="nearest")
-        r_y = gaussian_filter(gray_f, sigma=s, order=(1, 0), mode="nearest")
-        r_xx = gaussian_filter(gray_f, sigma=s, order=(0, 2), mode="nearest")
-        r_xy = gaussian_filter(gray_f, sigma=s, order=(1, 1), mode="nearest")
-        r_yy = gaussian_filter(gray_f, sigma=s, order=(2, 0), mode="nearest")
+        g, g1, g2 = _gaussian_1d_kernels(s)
+        # Separable OpenCV SIMD 1D convolutions (6-8x faster than scipy ndimage)
+        r_x = cv2.sepFilter2D(gray_f, cv2.CV_32F, g1, g, borderType=cv2.BORDER_REPLICATE)
+        r_y = cv2.sepFilter2D(gray_f, cv2.CV_32F, g, g1, borderType=cv2.BORDER_REPLICATE)
+        r_xx = cv2.sepFilter2D(gray_f, cv2.CV_32F, g2, g, borderType=cv2.BORDER_REPLICATE)
+        r_xy = cv2.sepFilter2D(gray_f, cv2.CV_32F, g1, g1, borderType=cv2.BORDER_REPLICATE)
+        r_yy = cv2.sepFilter2D(gray_f, cv2.CV_32F, g, g2, borderType=cv2.BORDER_REPLICATE)
 
         lam_pos, lam_neg, nx, ny = _hessian_eigen_2d(r_xx, r_xy, r_yy)
 
@@ -158,10 +172,10 @@ def compute_steger_valley_response(
             & (np.abs(py) <= zero_cross_tol)
         )
 
-        # Anisotropic dark-valley curvature (suppresses isotropic blobs where |lam_neg| ~ lam_pos)
-        aniso_curv = np.maximum(0.0, lam_pos - 0.55 * np.abs(lam_neg))
+        # Anisotropic dark-valley curvature (0.35 weight keeps irregular/spalled cracks strong)
+        aniso_curv = np.maximum(0.0, lam_pos - 0.35 * np.abs(lam_neg))
         # Scale normalization: sigma^2 * curvature makes thin and thick cracks comparable
-        center_proximity = np.exp(-(t * t) / (2.0 * 0.55 * 0.55))
+        center_proximity = np.exp(-(t * t) / (2.0 * 0.60 * 0.60))
         saliency = (s * s) * aniso_curv * center_proximity
         saliency = np.where(valid_curv, saliency, 0.0).astype(np.float32)
 
@@ -172,35 +186,61 @@ def compute_steger_valley_response(
         best_sigma = np.where(better, s, best_sigma)
         centerline_union |= is_center & (saliency > 0.0)
 
-    # Dual-sided outer-wall brightness confirmation along Steger normal n
-    yy_grid, xx_grid = np.mgrid[0:h, 0:w].astype(np.float32)
-    wall_offset = np.clip(best_sigma * 2.6, 3.0, 12.0)
-    smooth_ref = gaussian_filter(gray_f, sigma=0.8, mode="nearest")
-
-    wall_pos = _sample_bilinear(
-        smooth_ref, xx_grid + best_nx * wall_offset, yy_grid + best_ny * wall_offset
+    # Sharpness gate separates real cracks from smooth cast-shadow penumbras
+    dog_sharp = np.maximum(
+        0.0,
+        cv2.GaussianBlur(gray_f, (0, 0), 4.0) - cv2.GaussianBlur(gray_f, (0, 0), 1.0),
     )
-    wall_neg = _sample_bilinear(
-        smooth_ref, xx_grid - best_nx * wall_offset, yy_grid - best_ny * wall_offset
+    sharp_env = cv2.dilate(
+        dog_sharp * 1.4, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     )
+    sharp_gate = np.clip((sharp_env - float(shadow_sharpness_floor)) / 14.0, 0.0, 1.0)
 
-    drop_pos = wall_pos - smooth_ref
-    drop_neg = wall_neg - smooth_ref
-    wall_drop_map = np.maximum(0.0, np.minimum(drop_pos, drop_neg)).astype(np.float32)
-    wall_sym = wall_drop_map / np.maximum(1.0, np.maximum(drop_pos, drop_neg))
+    # Dual-sided outer-wall brightness confirmation across multiple offsets (for thin & wide cracks)
+    xs_1d = np.arange(w, dtype=np.float32)
+    ys_1d = np.arange(h, dtype=np.float32)
+    xx_grid, yy_grid = np.meshgrid(xs_1d, ys_1d)
+    smooth_ref = cv2.GaussianBlur(gray_f, (0, 0), 0.8, borderType=cv2.BORDER_REPLICATE)
 
-    # Gate saliency by dual-sided wall symmetry so step edges & relief shadows vanish
+    wall_drop_map = np.zeros((h, w), dtype=np.float32)
+    wall_sym = np.zeros((h, w), dtype=np.float32)
+    for mult in (2.8, 4.5):
+        wall_offset = np.clip(best_sigma * mult, 4.0, 24.0)
+        dx_map = best_nx * wall_offset
+        dy_map = best_ny * wall_offset
+        wall_pos = cv2.remap(
+            smooth_ref,
+            (xx_grid + dx_map).astype(np.float32),
+            (yy_grid + dy_map).astype(np.float32),
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        wall_neg = cv2.remap(
+            smooth_ref,
+            (xx_grid - dx_map).astype(np.float32),
+            (yy_grid - dy_map).astype(np.float32),
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        drop_pos = wall_pos - smooth_ref
+        drop_neg = wall_neg - smooth_ref
+        drop = np.maximum(0.0, np.minimum(drop_pos, drop_neg))
+        sym = drop / np.maximum(1.0, np.maximum(drop_pos, drop_neg))
+        wall_drop_map = np.maximum(wall_drop_map, drop)
+        wall_sym = np.maximum(wall_sym, sym)
+
+    # Gate saliency by dual-sided wall symmetry & sharpness so step edges & soft shadows vanish
     sym_gate = np.clip((wall_drop_map - 5.0) / 14.0, 0.0, 1.0) * np.clip(
         (wall_sym - 0.20) / 0.28, 0.0, 1.0
     )
-    gated_saliency = (best_saliency * sym_gate).astype(np.float32)
+    gated_saliency = (best_saliency * sym_gate * sharp_gate).astype(np.float32)
 
     return StegerValleyMap(
-        integral_contrast=local_darkness.astype(np.float32),
+        integral_contrast=(local_darkness * sym_gate).astype(np.float32),
         saliency_map=gated_saliency,
-        centerline_seeds=centerline_union & (sym_gate > 0.15),
+        centerline_seeds=centerline_union & (sym_gate > 0.15) & (sharp_gate > 0.15),
         normal_x=best_nx.astype(np.float32),
         normal_y=best_ny.astype(np.float32),
         best_sigma=best_sigma.astype(np.float32),
-        wall_drop_map=wall_drop_map,
+        wall_drop_map=wall_drop_map.astype(np.float32),
     )

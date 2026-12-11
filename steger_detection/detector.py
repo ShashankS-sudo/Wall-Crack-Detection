@@ -23,17 +23,18 @@ class StegerConfig:
 
     surface_preset: str = "General"
     max_dimension: Optional[int] = 1400
-    sigmas: Tuple[float, ...] = (1.2, 2.2, 3.5)
-    integral_window: int = 51
-    zero_cross_tol: float = 0.60
-    min_saliency: float = 16.0
-    mad_sigma: float = 4.0
-    min_integral_contrast: float = 18.0
-    max_link_gap: int = 28
-    max_mean_path_cost: float = 6.5
-    min_path_pixels: int = 24
-    max_half_width: float = 12.0
-    min_wall_rise: float = 8.0
+    sigmas: Tuple[float, ...] = (1.2, 2.4, 4.0, 5.8)
+    integral_window: int = 61
+    zero_cross_tol: float = 0.65
+    shadow_sharpness_floor: float = 13.0
+    min_saliency: float = 8.5
+    mad_sigma: float = 3.5
+    min_integral_contrast: float = 13.0
+    max_link_gap: int = 45
+    max_mean_path_cost: float = 7.5
+    min_path_pixels: int = 20
+    max_half_width: float = 24.0
+    min_wall_rise: float = 7.0
 
 
 @dataclass
@@ -51,39 +52,44 @@ class StegerDetectionResult:
 
 _STEGER_PRESETS: Dict[str, Dict[str, object]] = {
     "General": {
-        "sigmas": (1.2, 2.2, 3.5),
-        "min_saliency": 16.0,
-        "mad_sigma": 4.0,
-        "min_integral_contrast": 18.0,
-        "min_path_pixels": 24,
+        "sigmas": (1.2, 2.4, 4.0, 5.8),
+        "min_saliency": 8.5,
+        "mad_sigma": 3.5,
+        "min_integral_contrast": 13.0,
+        "shadow_sharpness_floor": 13.0,
+        "min_path_pixels": 20,
     },
     "Concrete": {
-        "sigmas": (1.4, 2.5, 4.0),
-        "min_saliency": 17.0,
-        "mad_sigma": 4.2,
-        "min_integral_contrast": 18.0,
-        "min_path_pixels": 28,
-    },
-    "Building Wall / Plaster": {
-        "sigmas": (1.0, 1.8, 3.0),
-        "min_saliency": 15.0,
-        "mad_sigma": 3.8,
-        "min_integral_contrast": 16.0,
+        "sigmas": (1.2, 2.5, 4.2, 6.0),
+        "min_saliency": 8.5,
+        "mad_sigma": 3.6,
+        "min_integral_contrast": 13.0,
+        "shadow_sharpness_floor": 12.5,
         "min_path_pixels": 22,
     },
+    "Building Wall / Plaster": {
+        "sigmas": (1.0, 2.0, 3.5),
+        "min_saliency": 8.5,
+        "mad_sigma": 3.5,
+        "min_integral_contrast": 12.0,
+        "shadow_sharpness_floor": 14.5,
+        "min_path_pixels": 20,
+    },
     "Road / Asphalt": {
-        "sigmas": (1.5, 2.6, 4.2),
-        "min_saliency": 18.0,
-        "mad_sigma": 4.5,
-        "min_integral_contrast": 20.0,
-        "min_path_pixels": 32,
+        "sigmas": (1.4, 2.6, 4.2, 6.0),
+        "min_saliency": 9.5,
+        "mad_sigma": 3.8,
+        "min_integral_contrast": 15.0,
+        "shadow_sharpness_floor": 13.0,
+        "min_path_pixels": 26,
     },
     "Structural (Beam/Column/Bridge)": {
-        "sigmas": (1.2, 2.2, 3.5),
-        "min_saliency": 16.0,
-        "mad_sigma": 4.0,
-        "min_integral_contrast": 18.0,
-        "min_path_pixels": 24,
+        "sigmas": (1.2, 2.4, 4.0, 5.8),
+        "min_saliency": 8.5,
+        "mad_sigma": 3.5,
+        "min_integral_contrast": 13.0,
+        "shadow_sharpness_floor": 13.0,
+        "min_path_pixels": 22,
     },
 }
 
@@ -97,6 +103,7 @@ def get_steger_preset(name: str = "General") -> StegerConfig:
         min_saliency=float(preset["min_saliency"]),
         mad_sigma=float(preset["mad_sigma"]),
         min_integral_contrast=float(preset["min_integral_contrast"]),
+        shadow_sharpness_floor=float(preset["shadow_sharpness_floor"]),
         min_path_pixels=int(preset["min_path_pixels"]),
     )
 
@@ -116,19 +123,35 @@ def detect_cracks_steger(
         sigmas=cfg.sigmas,
         integral_window=cfg.integral_window,
         zero_cross_tol=cfg.zero_cross_tol,
+        shadow_sharpness_floor=cfg.shadow_sharpness_floor,
     )
 
-    # Adaptive MAD threshold on Steger valley saliency
+    # Adaptive MAD threshold + centerline hysteresis for wide/weathered crack continuity
     sal = valley.saliency_map
     med = float(np.median(sal))
     mad = float(np.median(np.abs(sal - med))) * 1.4826
     sal_thresh = max(cfg.min_saliency, med + cfg.mad_sigma * max(mad, 1.0))
 
-    seed_mask = (
+    strong_seeds = (
         valley.centerline_seeds
         & (sal >= sal_thresh)
         & (valley.integral_contrast >= cfg.min_integral_contrast)
     )
+    weak_seeds = (
+        valley.centerline_seeds
+        & (sal >= sal_thresh * 0.40)
+        & (valley.integral_contrast >= cfg.min_integral_contrast * 0.50)
+    )
+    if np.any(strong_seeds):
+        weak_dil = cv2.dilate(
+            weak_seeds.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)
+        )
+        _, cc_lbls = cv2.connectedComponents(weak_dil, connectivity=8)
+        strong_lbls = np.unique(cc_lbls[strong_seeds])
+        strong_lbls = strong_lbls[strong_lbls > 0]
+        seed_mask = np.isin(cc_lbls, strong_lbls) & weak_seeds
+    else:
+        seed_mask = strong_seeds
 
     centerline_mask = link_crack_paths(
         seed_mask=seed_mask,

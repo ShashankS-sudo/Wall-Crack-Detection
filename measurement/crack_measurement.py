@@ -341,7 +341,7 @@ def measure_cracks(
     all_samples: List[WidthSample] = []
     full_skeleton = np.zeros_like(binary_mask)
     full_lantuejoul = np.zeros_like(binary_mask)
-    clean_labels = np.zeros((height, width), dtype=np.int32)
+    label_remap = np.zeros(num_labels, dtype=np.int32)
     max_K = 0
 
     crack_idx = 0
@@ -351,29 +351,60 @@ def measure_cracks(
             continue
 
         crack_idx += 1
-        comp_mask = np.where(raw_labels == label_id, np.uint8(255), np.uint8(0))
-        clean_labels[raw_labels == label_id] = crack_idx
+        label_remap[label_id] = crack_idx
 
-        # Eqs. (16)-(18): Skeletonization
-        skel_res = extract_skeleton(comp_mask, method=skeleton_method)
-        full_skeleton = cv2.bitwise_or(full_skeleton, skel_res.skeleton_mask)
-        full_lantuejoul = cv2.bitwise_or(full_lantuejoul, skel_res.lantuejoul_mask)
+        bx = int(stats[label_id, cv2.CC_STAT_LEFT])
+        by = int(stats[label_id, cv2.CC_STAT_TOP])
+        bw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+
+        # Operate on tight bounding-box ROI + 1px zero border for huge speedups
+        roi_labels = raw_labels[by : by + bh, bx : bx + bw]
+        roi_mask = np.where(roi_labels == label_id, np.uint8(255), np.uint8(0))
+        padded_mask = cv2.copyMakeBorder(
+            roi_mask, 1, 1, 1, 1, borderType=cv2.BORDER_CONSTANT, value=0
+        )
+
+        # Eqs. (16)-(18): Skeletonization on compact ROI
+        skel_res = extract_skeleton(padded_mask, method=skeleton_method)
+        skel_inner = skel_res.skeleton_mask[1:-1, 1:-1]
+        lant_inner = skel_res.lantuejoul_mask[1:-1, 1:-1]
+
+        full_skeleton[by : by + bh, bx : bx + bw] = cv2.bitwise_or(
+            full_skeleton[by : by + bh, bx : bx + bw], skel_inner
+        )
+        full_lantuejoul[by : by + bh, bx : bx + bw] = cv2.bitwise_or(
+            full_lantuejoul[by : by + bh, bx : bx + bw], lant_inner
+        )
         max_K = max(max_K, skel_res.iterations_K)
 
         # Eq. (21): Unrefined crack pixel count E
-        E_comp = int(np.count_nonzero(comp_mask))
+        E_comp = comp_area
         l_comp = max(1, skel_res.skeleton_pixel_count)
         length_px = float(l_comp)
         length_cal = mu * length_px  # L = mu * l
 
-        # Eqs. (19)-(20): Vertical/normal line widths along split skeleton
-        samples, junction_count = _sample_crack_widths(
-            comp_mask=comp_mask,
+        # Eqs. (19)-(20): Vertical/normal line widths along split skeleton in ROI
+        samples_roi, junction_count = _sample_crack_widths(
+            comp_mask=padded_mask,
             comp_skel=skel_res.skeleton_mask,
             crack_id=crack_idx,
             mu=mu,
             sample_step=width_sample_step,
         )
+        off_x = bx - 1
+        off_y = by - 1
+        samples = [
+            WidthSample(
+                crack_id=s.crack_id,
+                skeleton_xy=(s.skeleton_xy[0] + off_x, s.skeleton_xy[1] + off_y),
+                edge_p1=(s.edge_p1[0] + off_x, s.edge_p1[1] + off_y),
+                edge_p2=(s.edge_p2[0] + off_x, s.edge_p2[1] + off_y),
+                width_px=s.width_px,
+                width_calibrated=s.width_calibrated,
+            )
+            for s in samples_roi
+        ]
         all_samples.extend(samples)
 
         # Average width from Eq. (21): d_avg_px = E / l, d_avg_cal = mu * (E / l)
@@ -391,11 +422,10 @@ def measure_cracks(
             mean_sampled_px = avg_w_px
 
         # Eq. (22): Minimum circumscribed rectangular area S = mu^2 * (X2 - X1) * (Y2 - Y1)
-        ys, xs = np.where(comp_mask > 0)
-        X1 = int(np.min(xs))
-        X2 = int(np.max(xs))
-        Y1 = int(np.min(ys))
-        Y2 = int(np.max(ys))
+        X1 = bx
+        X2 = bx + bw - 1
+        Y1 = by
+        Y2 = by + bh - 1
         mesh_px2 = float(max(1, X2 - X1) * max(1, Y2 - Y1))
         mesh_cal = (mu * mu) * mesh_px2
 
@@ -432,6 +462,8 @@ def measure_cracks(
                 width_samples=samples,
             )
         )
+
+    clean_labels = label_remap[raw_labels]
 
     if not regions:
         empty = np.zeros_like(binary_mask)

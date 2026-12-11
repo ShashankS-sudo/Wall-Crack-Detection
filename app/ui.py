@@ -294,6 +294,13 @@ def render_pipeline_sidebar(
             int(scfg.max_dimension or 1400),
             100,
         )
+        scfg.shadow_sharpness_floor = st.slider(
+            "Shadow Penumbra Rejection Floor",
+            6.0,
+            25.0,
+            float(scfg.shadow_sharpness_floor),
+            0.5,
+        )
         scfg.min_saliency = st.slider(
             "Min Steger Valley Saliency",
             4.0,
@@ -311,7 +318,7 @@ def render_pipeline_sidebar(
         scfg.max_link_gap = st.slider(
             "Minimal-Path Max Link Gap (px)",
             0,
-            60,
+            80,
             int(scfg.max_link_gap),
             2,
         )
@@ -325,7 +332,7 @@ def render_pipeline_sidebar(
         scfg.max_half_width = st.slider(
             "Max Crack Half-Width Search (px)",
             4.0,
-            25.0,
+            32.0,
             float(scfg.max_half_width),
             1.0,
         )
